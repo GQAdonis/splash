@@ -3711,6 +3711,13 @@ void testInvalidConfigIsRefused() {
   for (const double share : {-0.5, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
     refused([share](EngineConfig &config) { config.scheduling.decodeShare = share; },
             "decode share must be nonnegative and finite");
+  // The contended floor is a power of two the scheduler can halve to (zero:
+  // the bootstrap's GPU-family default), and the isolated bound positive.
+  for (const uint32_t rows : {32U, 96U, 4096U})
+    refused([rows](EngineConfig &config) { config.contendedPrefillRows = rows; },
+            "the contended prefill floor must be a power of two");
+  refused([](EngineConfig &config) { config.prefillCommandMilliseconds = 0.0; },
+          "the isolated prefill bound must be positive");
 }
 
 void testSpeculativeCountsStayWithEachConcurrentRequest() {

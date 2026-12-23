@@ -148,10 +148,13 @@ struct TensorScale {
   float divisor = 1.0F;
   uint64_t blocks = 0;
   std::optional<float> value{};
+  bool float16 = false;
 
-  // The g of a stored value's bits: an F32's, or a BF16's in the low 16.
+  // The bytes of a stored value.
+  [[nodiscard]] uint64_t valueBytes() const noexcept { return bfloat16 || float16 ? 2 : 4; }
+  // The g of a stored value's bits: an F32's, or a BF16's or F16's in the low 16.
   [[nodiscard]] float g(uint32_t bits) const noexcept {
-    const float quotient = (bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / divisor;
+    const float quotient = (valueBytes() == 2 ? widenFloat16(uint16_t(bits), float16) : std::bit_cast<float>(bits)) / divisor;
     return reciprocal ? 1.0F / quotient : quotient;
   }
 };
@@ -201,7 +204,9 @@ struct Fill {
   std::vector<uint8_t> bytes;
 };
 // How a copy writes each value: as stored, narrowed from F32 or F16 to the
-// bf16 value it equals exactly (rows the kernels read as bf16), widened from
+// bf16 value it equals exactly (rows the kernels read as bf16), rounded from
+// F16 to the nearest bf16 (ties to even; the 16-bit values of an F16
+// checkpoint that the kernels read as bf16), widened from
 // BF16 or F16 to the F32 value it equals (rows the kernels read as F32), as
 // the F32 decay -exp(A_log) of a safetensors GDN's A_log, BF16, F16 or F32, which
 // float(-exp(double)) rounds once, as the F32 values of a quantized tensor's
@@ -215,13 +220,14 @@ struct Fill {
 // |w| < 2^-16 or |w| >= 2^24, which it may round once), as the F32 w * factor
 // of a BF16, F16 or F32 RMSNorm weight w, the product rounded once (the norm
 // a linear head reads, where its logits take a multiplier: Muse Glimmer's),
-// or as the F32 values of BF16 or F32
+// or as the F32 values of BF16, F16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
 // matrix stored transposed of the one its image holds, as Inkling 2's
 // relative bias is), every row in one step.
 enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
+  RoundToBfloat16,
   WidenToFloat32,
   Decay,
   DequantizeToFloat32,
@@ -530,6 +536,9 @@ class MetadataCheck final {
 public:
   MetadataCheck(const GgufFile &file, std::string_view architecture);
   void expect(std::string_view key, uint64_t value);
+  // As expect, where the GGUF states the key at all: a key some converters
+  // omit, held to the value wherever it is written, of any type.
+  void expectIfPresent(std::string_view key, uint64_t value);
   void expectFloat(std::string_view key, double value);
   void expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches);
   // Names `text` among the mismatches.

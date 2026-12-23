@@ -216,6 +216,17 @@ struct ProjectionCalibration final {
   uint32_t int8WholeStackWeights = kNever;
   uint32_t int8PairStackWeights = kNever;
   uint32_t int8PairQ80Inputs = kNever;
+  // K-split tiers for long prefill chunks (GgufPrefill) over the chunk's
+  // 2D grid of 64-row by 64-column tiles; empty leaves prefill unsplit.
+  std::span<const SplitTier> prefillSplits{};
+  // Decode steps on Apple7/8's MMA prefill tile split deeper on large-K
+  // projections (k >= minInputs) whose unsplit 64x64 grid sits at most
+  // maxGridPerCore per core; empty tiers leave decode on prefillSplits.
+  struct DecodePrefillSplits final {
+    std::span<const SplitTier> tiers{};
+    uint32_t minInputs = 0;
+    uint32_t maxGridPerCore = 0;
+  } decodePrefillSplits{};
   // Minimum column tiles per core for one 48-row group on unsplit plain Q4_K decode.
   uint32_t q4kWideFromTiles = kNever;
 };
@@ -320,6 +331,11 @@ struct AttentionCalibration final {
   // the attention plans take the row alone, so KernelCalibration::of gives it
   // here as it gives `cores`. A row no device made has Apple10's.
   MatmulLanes matmulLanes = MatmulLanes::Quads;
+  // Apple7/8 (M1, M2): decode steps of relative attention over INT8 pages with
+  // bf16 queries run the register tile
+  // (metal/kernels/decode/relative_attention_register.metal) rather than the
+  // emulated matmul2d kernels.
+  bool registerRelative = false;
 };
 
 // The MoE expert passes' tiles (selectMoe).
@@ -339,6 +355,10 @@ struct MoeCalibration final {
   // The rows from which a target's oQh experts run strips of 32 columns on
   // 32-row tiles (MoeConfig::trellisWide): the family's (KernelCalibration::of).
   uint32_t trellisWideRows = kNever;
+  // A prefill chunk of a block with a gate softcap (Inkling) runs 8-row expert
+  // tiles while its routes average at most this many an expert: Apple7's
+  // (kApple7Moe); one elsewhere.
+  uint32_t softcapPrefillSmallTileRoutes = 1;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -407,6 +427,11 @@ struct KernelCalibration final {
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
   uint64_t memoryBytesPerSecond = 0;
+  // Apple7/8: the staged and prefill tiles run on simdgroup MMA kernels
+  // (kernels/shared/gguf_linear_mma.metal, moe_gguf_mma.metal), as their MPP
+  // matmul2d runs far below that rate; the register tile runs its F32
+  // instances over an fp32 table (LinearConfig::fp32Table).
+  bool simdgroupMma = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -752,6 +777,90 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
   return row;
 }();
 
+// Apple7/8's MMA kernels (one tier): their partitions stay latency-bound
+// longer, so a core takes four times as many threadgroups. On a 32-core M1 Max
+// at one lane (ms, the policy's split against {6, 512}'s): Q4_K 5120 x 17408
+// S8 0.369 against S4 0.433, 17408 x 5120 S4 0.331 against S1 0.353, Q5_K
+// 12288 x 5120 S4 0.264 against S1 0.302, Q4_K 5120 x 6144 S8 0.151 against
+// S4 0.164; at four lanes within 5% of either.
+inline constexpr SplitTier kMmaTiers[] = {{24, 512}};
+// Narrow prefill grids on Apple7/8's 64x64 MMA tile starve cores at S1:
+// Q8_0 320x10240 (Flash-Next hyper-connection down) gains 3.5-4.1x at
+// 128 rows (0.670-0.791 -> 0.193 ms at S8) and -38% at 384 rows (0.677 ->
+// 0.422 ms at S8) on a 38-core M2 Max, cutting 128/384-row appends on 64K
+// history by 13.7%/3.7% in decode-profile while leaving wide projections
+// (e.g. 2560x6144 at >= 1024 rows, 5120x17408 from 384 rows) unsplit.
+inline constexpr SplitTier kMmaPrefillTiers[] = {{8, 512, 8}};
+// Decode steps on Apple7/8's 64x64 MMA prefill tile (`#84`): #73's 8 TG/core
+// ceiling halves K splits on large-K projections (K >= 8192) where grids are
+// still short per core. Measured on M2 Max (38c) across Q4_0/af4g64/Q4_K/Q6_K
+// (+ Q5_K on 5120x17408):
+// - 27B down (5120x17408): S8 vs S4 at 40-64 rows (-3.3% to -6.0%, g/c 2.11),
+//   S4 vs S2 at 80-128 rows (-5.1% to -7.8%, g/c 4.21); on a 14c M1 Pro S4 beats
+//   S2 by ~5% at 40-64 rows (CarloArpini, g/c 5.71). Moving g/c 11.42 at K 17408
+//   from S1 to S2 lost 5.15% (Q4_K 13888x17408 at 128 rows), so maxGridPerCore = 6
+//   restricts the deeper tier to g/c <= 6.
+// - 122B gdn-output (3072x8192): S8 vs S4 at 80-128 rows (g/c 2.53, -2.1% to
+//   -4.0% on q40/af4g64, -0.3% to -3.4% on q4k/q6k) and at 40-64 rows (-3.0% to
+//   -6.6%); emulated g/c 5.05-6.00 (12288x8192, 14592x8192) S4 vs S2 wins -4.3%
+//   to -7.6% on q4k/af4g64 at 40-64 rows.
+// Across every family in the kernel selection golden (with maxGridPerCore = 6):
+// - Qwen3.8-27B (GGUF & MLX) down 5120x17408: 33-64 rows 14/16/19c S2->S4 and
+//   24/30/32/38c S4->S8 (8/10c stay S1); 65-128 rows 30/32/38c S2->S4 (8-19c
+//   stay S1, 24c stays S2).
+// - Qwen3.5-122B-A10B gdn-output 3072x8192: 33-64 rows 8/10c S2->S4 and
+//   14/16/19/24c S4->S8 (30-38c already S8); 65-128 rows 16/19/24c S2->S4 and
+//   30/32/38c S4->S8 (8/10c stay S1, 14c stays S2).
+// - Qwen3.6-35B-A3B, Qwen3.8-Flash-Next (HC down 320x10240 already hits S8),
+//   and Flint: unchanged across 8-38c and 33-128 rows.
+// K <= 6144 stays on kMmaPrefillTiers because M2 Max and CarloArpini's 14c M1 Pro
+// disagree at g/c = 4.5-6.9 (Q4_K 13888x6144 and Q8_0 11264x2048 favor S2 by
+// 5.1-7.6% on M2 Max where M1 Pro favors S1 by 4-10%), waiting for M1 Max / M1 Pro data.
+inline constexpr SplitTier kMmaDecodePrefillTiers[] = {{16, 512, 8}};
+inline constexpr ProjectionCalibration::DecodePrefillSplits kMmaDecodePrefillSplits{
+    .tiers = kMmaDecodePrefillTiers, .minInputs = 8192, .maxGridPerCore = 6};
+
+// Apple7/8's register tile over MLX affine units: a wave law, its constants a grid search's fit to the 27B MLX
+// 4-bit projections' fastest splits at one to four lanes on a 32-core M1 Max, weighted by their calls a decode step.
+// Summed over one to four lanes it leaves 1.2 ms a step from the fastest splits, where kRegisterTiers leave 7.6.
+inline constexpr WaveLaw kApple7AffineRegisterLaw{
+    .tile = {12, 10, 6},
+    .gateUpPair = {1, 0, 1},
+    // Fitted before 1.7.2's wide units (wideBits16 kNever, sixteenRowResident
+    // 0), which 1.9.0's WaveLaw no longer has.
+    .partitionInputs = 1024,
+    .maximumSplits = 16};
+
+// Apple7/8 decode on the register tile's F32 instances wherever every format
+// takes it: the MMA tile's per-element dequantization through threadgroup
+// memory bounds MLX 4-bit decode there. Other plans of up to 32 rows run
+// the staged MMA tile of their rows (kMaximumMmaStagedRows), longer ones the
+// 64-row MMA prefill tile.
+inline constexpr ProjectionCalibration kApple7Projection{
+    .registerSplits = TierLaw{kRegisterTiers},
+    .stagedSplits = TierLaw{kMmaTiers, 2},
+    .decodeRegister = {{{
+        {kAlways, kAlways, kAlways, kAlways},
+        {kAlways, kAlways, kAlways, kAlways},
+        {kAlways, kAlways, kAlways, kAlways},
+        {kAlways, kAlways, kAlways, kAlways},
+    }}},
+    .spreadFromCores = kNever,
+    .onePassFromCores = kNever,
+    .sixteenRowBelowBits16 = 0,
+    // fp32-only matrix operations: bf16 activations in decode and prefill.
+    .decodeInt8FromRows = kNever,
+    .prefillDecodeTileRows = GGUF_ROW_GROUP_ROWS,
+    .prefillInt8 = false,
+    // As Apple9: no matrix tile but the oQh projections' (trellisProjection),
+    // no shared prefill stage, a dispatch a format.
+    .matrixSplits = kMatrixLaw,
+    .prefillSharedStage = {.ownGroups = kNever, .cachedRowBytes = kNever, .fromThreadgroups = 0},
+    .prefillFused = false,
+    .prefillSplits = kMmaPrefillTiers,
+    .decodePrefillSplits = kMmaDecodePrefillSplits,
+};
+
 // ---- Float projections ----------------------------------------------------
 
 // The neural accelerator tile needs them (MatmulLanes::Quads) and enough of its
@@ -961,6 +1070,9 @@ inline constexpr uint32_t kMatrixMoeChainedRows = 256, kApple10GridChainedRows =
 // rows and between 3% less and 5% more at 1,024 and 2,048, and a 16-core M5 Pro
 // as long to 7% more from 128.
 inline constexpr uint32_t kApple11TrellisWideRows = 128;
+// The M1 (Apple7) runs a softcapped block's prefill chunks of up to four
+// routes an expert on 8-row expert tiles (986037dc).
+inline constexpr MoeCalibration kApple7Moe{.softcapPrefillSmallTileRoutes = 4};
 
 // ---- The DFlash2 draft --------------------------------------------------------
 
@@ -1003,6 +1115,10 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 // Below 32 rows no GPU gains.
 inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16, .prefillBlockRowsPerCore = 2};
 inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8, .prefillBlockRowsPerCore = 2};
+// Apple7/8 have no table kernel of sixteen (gdn.metal's Table16F). They take
+// Apple9's block rows unmeasured: the blocks run on the ALUs'
+// simdgroup_matrix kernels (prefill/gdn_blocks_alu.metal).
+inline constexpr GdnKernelCalibration kApple7Gdn{.ownCoreSimdgroups = 8, .prefillBlockRowsPerCore = 2};
 
 // ---- Hyper-connection mix norm ------------------------------------------------
 
@@ -1064,7 +1180,10 @@ inline constexpr MessageGateCalibration kApple9MessageGate = [] {
 inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device) noexcept {
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
-  const MatmulLanes lanes = gpu == GpuClass::Apple9 ? MatmulLanes::Pairs : MatmulLanes::Quads;
+  // Apple7/8 have no neural accelerators and emulate matmul2d in their tensor
+  // ops: they take Apple9's layout, so no kernel that needs quads runs there.
+  const MatmulLanes lanes =
+      gpu == GpuClass::Apple9 || gpu == GpuClass::Apple7 ? MatmulLanes::Pairs : MatmulLanes::Quads;
   AttentionCalibration attention =
       gpu != GpuClass::Apple9 ? kApple10Attention
                               : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
@@ -1075,6 +1194,18 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
     moe.matrixChainedRows = kMatrixMoeChainedRows;
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
+  }
+  // Apple7/8 (M1, M2): the MMA register and staged tiles (kApple7Projection),
+  // Apple9's attention with relative attention's register decode tile, and no
+  // accelerators (MatmulLanes::Pairs).
+  if (gpu == GpuClass::Apple7) {
+    attention = kApple9Attention;
+    attention.cores = cores;
+    attention.matmulLanes = lanes;
+    attention.registerRelative = true;
+    return {cores, lanes, kApple7Projection, kApple9FloatTile, kApple9DenseTile, attention,
+            device.appleGpuFamily == 7 ? kApple7Moe : moe, kApple10Draft, kApple7Gdn, kHyperNorm,
+            kApple9MessageGate, device.memoryBytesPerSecond, true};
   }
   if (gpu != GpuClass::Apple9)
     return {cores, lanes,

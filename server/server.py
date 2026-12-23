@@ -1386,8 +1386,32 @@ def _sampling_defaults(family, args):
     return {**asdict(family.sampling), **dict(args.sampling_default)}
 
 
+# After macOS aborts a prefill command for stalling the display, each restart
+# halves the bound down to this floor, the contended-prefill bound.
+PREFILL_BOUND_FLOOR_MS = 500
+DISPLAY_STALL_ABORT = "ImpactingInteractivity"
+
+
+def _prefill_bound(args):
+    return (
+        serve_options.PREFILL_BOUND_DEFAULT_MS
+        if args.prefill_bound_ms is None
+        else args.prefill_bound_ms
+    )
+
+
+def _prefill_bound_scope(args):
+    return args.prefill_bound_scope or "buffer"
+
+
 def _native_command(
-    args, model_root, relaunch_context=None, gpu_share=None, video_format=None
+    args,
+    model_root,
+    relaunch_context=None,
+    gpu_share=None,
+    video_format=None,
+    prefill_bound_ms=None,
+    prefill_bound_scope=None,
 ):
     """The engine's command line serving model_root, a relaunch's with
     `relaunch_context`, the context the first engine served, and `gpu_share`,
@@ -1395,10 +1419,16 @@ def _native_command(
     as the first engine was, for --max-context or the automatic context, and
     serves what its plan holds of the first engine's context, where its own
     automatic one would follow a Neural Engine split calibrated anew. A
-    family that takes video (`video_format`) states its largest video's
-    pixels, which the engine stages whole where its tower takes video."""
+    relaunch after a display-stall abort runs `prefill_bound_ms` per
+    `prefill_bound_scope` (_shorter_prefill_after_display_stall). A family
+    that takes video (`video_format`) states its largest video's pixels,
+    which the engine stages whole where its tower takes video."""
     if gpu_share is not None:
         args = argparse.Namespace(**{**vars(args), "gpu_share": gpu_share})
+    if prefill_bound_ms is None:
+        prefill_bound_ms = _prefill_bound(args)
+    if prefill_bound_scope is None:
+        prefill_bound_scope = _prefill_bound_scope(args)
     command = [
         args.binary,
         "serve-native",
@@ -1409,7 +1439,61 @@ def _native_command(
         command.extend(("--max-video-bytes", str(video_format.max_pixel_bytes)))
     if relaunch_context is not None:
         command.extend(("--relaunch-context", str(relaunch_context)))
+    # The Neural Engine split's share and least rows, which --disable-ane
+    # overrides.
+    if args.ane_ffn_share is not None and not args.disable_ane:
+        command.extend(("--ane-ffn-share", str(args.ane_ffn_share)))
+    if args.ane_ffn_minimum_rows is not None and not args.disable_ane:
+        command.extend(("--ane-ffn-minimum-rows", str(args.ane_ffn_minimum_rows)))
+    if args.prefill_mode != "bounded":
+        command.extend(("--prefill-mode", args.prefill_mode))
+    elif prefill_bound_ms != serve_options.PREFILL_BOUND_DEFAULT_MS:
+        command.extend(("--prefill-bound-ms", str(prefill_bound_ms)))
+    if args.prefill_mode == "bounded" and prefill_bound_scope == "command":
+        command.extend(("--prefill-bound-scope", "command"))
     return command
+
+
+def _shorter_prefill_after_display_stall(
+    args, model_root, gpu_share=lambda: None, video_format=None
+):
+    """Relaunch command policy: macOS aborts a GPU command that holds the
+    GPU while the display needs it, and how long it tolerates depends on
+    the Mac and display load. Some Macs abort a long command however it is
+    split into command buffers, so the first such abort bounds whole
+    commands instead; each later one halves the bound for the next engine.
+    `gpu_share` gives the share POST /v1/gpu-share set last, if any;
+    `video_format` is the first engine's, which the next one keeps."""
+    bound = _prefill_bound(args)
+    scope = _prefill_bound_scope(args)
+
+    def command_after_failure(failure, first_ready=None):
+        nonlocal bound, scope
+        if args.prefill_mode != "bounded" or DISPLAY_STALL_ABORT not in str(failure):
+            return None
+        if scope == "buffer":
+            scope = "command"
+        elif bound <= PREFILL_BOUND_FLOOR_MS:
+            return None
+        else:
+            bound = max(PREFILL_BOUND_FLOOR_MS, bound // 2)
+        print_status(
+            f"Prefill bound · {bound} ms per {scope} after a macOS display-stall abort",
+            error=True,
+        )
+        context = None if first_ready is None else first_ready.max_context_tokens
+        # Built as each engine launches, with the GPU share set by then.
+        return lambda: _native_command(
+            args,
+            model_root,
+            context,
+            gpu_share(),
+            video_format,
+            prefill_bound_ms=bound,
+            prefill_bound_scope=scope,
+        )
+
+    return command_after_failure
 
 
 def _raise_descriptor_limit():
@@ -1662,6 +1746,10 @@ def main():
             pending_limit=admitted,
         )
         runtime.on_warming = warming
+        if serve_options.apple7_or_8():
+            runtime.command_after_failure = _shorter_prefill_after_display_stall(
+                args, model_root, lambda: runtime.gpu_share, video_format
+            )
         runtime.start()
         # Loaded here, while the engine loads: importing transformers takes
         # 0.35-0.75 s. A tokenizer the loader cannot read fails with whatever

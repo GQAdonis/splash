@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace splash::ops {
@@ -108,7 +109,7 @@ void BlockIndexer::addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer
 
 void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks,
                            const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                           const IndexerSequence &sequence) {
+                           const IndexerSequence &sequence, bool precise) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!(ropeScale > 0.0F)) throw std::invalid_argument("invalid indexer RoPE scale");
   requireDefaultEpsilon(keyNorm, "indexer key norm");
@@ -123,7 +124,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
   requireBytes(blocks.keys, uint64_t{sequence.rows} * kKeyBytes, "indexer keys");
   params.blocks = blocks.count;
   params.rope_scale = ropeScale;
-  graph.add("block_indexer_pool",
+  graph.add(poolPipeline(false, precise),
             {blocks.records, blocks.keys, blocks.pending, keyNorm.buffer, std::move(inverseFrequencies),
              sequence.indexTable},
             params, {blocks.count, 1, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
@@ -146,9 +147,11 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   // The rows in batches of the scratch's rows: a batch's whole 64-row tiles
   // on the 64-row kernel, its rows past them in tiles of 8 on the 8-row one.
   const uint32_t blockTiles = (blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS;
+  // Apple7/8 take the register product's kernels (_sgf).
+  const char *tile = sequence.scoreTile == AttentionTile::Register ? "_sgf" : "";
   const auto score = [&](const char *kernel, uint32_t rowTiles) {
     if (rowTiles)
-      graph.add(kernel, {queries, sequence.indexTable, scores}, params,
+      graph.add(std::string(kernel) + tile, {queries, sequence.indexTable, scores}, params,
                 {scoreGroups(rowTiles, blockTiles), rowTiles, 1}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
   };
   for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
@@ -195,10 +198,10 @@ BlockIndexerTreeParams treePoolParams(const IndexerBlocks &blocks, metal::MetalB
 
 void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                                const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                               const IndexerTreeRows &rows) {
+                               const IndexerTreeRows &rows, bool precise) {
   const BlockIndexerTreeParams params = treePoolParams(blocks, blockKeys, ropeScale, rows);
   requireDefaultEpsilon(keyNorm, "indexer key norm");
-  graph.add("block_indexer_pool_tree",
+  graph.add(poolPipeline(true, precise),
             {blocks.records, blocks.keys, rows.tree, rows.laneRows, keyNorm.buffer, std::move(inverseFrequencies),
              std::move(blockKeys)},
             params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
@@ -210,7 +213,7 @@ void BlockIndexer::addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBu
                                       metal::MetalBuffer ropeSin, metal::MetalBuffer queries,
                                       const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                                       const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies,
-                                      float ropeScale, const IndexerTreeRows &rows) {
+                                      float ropeScale, const IndexerTreeRows &rows, bool precise) {
   const BlockIndexerTreeParams tree = treePoolParams(blocks, blockKeys, ropeScale, rows);
   if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
   requireDefaultEpsilon(queryNorm, "indexer query norm");
@@ -223,7 +226,7 @@ void BlockIndexer::addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBu
   requireBytes(ropeSin, count * SPLASH_TARGET_ROPE_PAIRS * sizeof(float), "indexer RoPE sine");
   requireBytes(queries, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t), "indexer queries");
   // Heads past the key's pool: the queries' heads, the key's, then the pool.
-  graph.add("block_indexer_project_pool_tree",
+  graph.add(projectPoolPipeline(precise),
             {std::move(query), std::move(key), queryNorm.buffer, std::move(ropeCos), std::move(ropeSin),
              std::move(queries), blocks.keys, rows.laneRows, blocks.records, rows.tree, keyNorm.buffer,
              std::move(inverseFrequencies), std::move(blockKeys)},
@@ -257,10 +260,13 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
   requireBytes(scores, uint64_t{rows.rows} * rows.scoreStride * sizeof(float), "indexer score");
   // A lane's rows in one tile of the lane cap's rows: the threadgroups of the
-  // history's steps, then the last, the step's own blocks.
+  // history's steps, then the last, the step's own blocks. Apple7/8 take the
+  // register product's kernels (_sgf).
   const uint32_t historyTiles = (history + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS;
-  graph.add(rows.laneCap <= BLOCK_INDEXER_SCORE_ROWS ? "block_indexer_score_tree" : "block_indexer_score_tree16",
-            {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores}, params,
+  const std::string kernel = std::string(rows.laneCap <= BLOCK_INDEXER_SCORE_ROWS ? "block_indexer_score_tree"
+                                                                                  : "block_indexer_score_tree16") +
+                             (rows.scoreTile == AttentionTile::Register ? "_sgf" : "");
+  graph.add(kernel, {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores}, params,
             {scoreGroups(params.lanes, historyTiles) + 1, 1, params.lanes}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
   graph.addresses(rows.index.tables);
   addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));

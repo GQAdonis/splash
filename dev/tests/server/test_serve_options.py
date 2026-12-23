@@ -155,10 +155,36 @@ OPTIONS = {
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
     ),
+    "--prefill-mode": values(
+        "--prefill-mode", {"bounded": "bounded", "full": "full"}, ("fast", "")
+    ),
+    "--prefill-bound-ms": values(
+        "--prefill-bound-ms",
+        {"1": 1, "3000": 3000, "600000": 600000},
+        ("0", "-5", "2s", "600001", "1.5"),
+    ),
+    "--prefill-bound-scope": values(
+        "--prefill-bound-scope",
+        {"buffer": "buffer", "command": "command"},
+        ("layer", "", "Command"),
+    ),
     "--cached-states": values(
         "--cached-states", {"int8": "int8", "exact": "exact"}, ("", "fp32", "Exact")
     ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
+    "--ane-ffn-share": (
+        values("--ane-ffn-share", {"0": 0.0, "0.35": 0.35, "0.999": 0.999}, ())[0],
+        [
+            *values("--ane-ffn-share", {}, ("1", "-0.1", "nan", "inf", "half"))[1],
+        ],
+    ),
+    "--ane-ffn-minimum-rows": (
+        [(["--ane-ffn-minimum-rows=520", "--ane-ffn-share=0.35"], 520)],
+        [
+            ["--ane-ffn-minimum-rows=520"],
+            *values("--ane-ffn-minimum-rows", {}, ("0", "-1", "1.5", "rows"))[1],
+        ],
+    ),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
         [["--recalibrate-ane", "--disable-ane"]],
@@ -289,6 +315,11 @@ OPTIONS = {
         {"0": 0.0, "0.25": 0.25, "2": 2.0},
         ("-0.5", "inf", "nan", "half"),
     ),
+    "--contended-prefill-rows": values(
+        "--contended-prefill-rows",
+        {"64": 64, "256": 256, "2048": 2048},
+        ("0", "32", "63", "96", "4096", "bad"),
+    ),
     "--decode-gap": values(
         "--decode-gap",
         {"1": 1, "250": 250, "30000": 30000},
@@ -385,6 +416,9 @@ def native_command_lines():
 
 class ServeOptionsTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(
+            mock.patch.object(serve_options, "apple7_or_8", return_value=True)
+        )
         # The parsers' defaults ignore the caller's Splash settings.
         self.enterContext(mock.patch.dict(os.environ))
         for name in (
@@ -405,6 +439,20 @@ class ServeOptionsTests(unittest.TestCase):
             parse(arguments)
         self.assertEqual(raised.exception.code, 2)
         return stderr.getvalue()
+
+    def test_apple9_uses_upstream_options(self):
+        with (
+            mock.patch.object(serve_options, "apple7_or_8", return_value=False),
+            mock.patch.dict(os.environ, {"SPLASH_PREFILL_BOUND_MS": "1500"}),
+        ):
+            for parse, required in PARSERS:
+                args = parse(required)
+                self.assertIsNone(args.prefill_bound_ms)
+                self.assertNotIn("--prefill-bound-ms", serve_options.serve_argv(args))
+                for flag in ("--prefill-mode=full", "--ane-ffn-share=0.5"):
+                    self.assertIn(
+                        "unrecognized arguments", self.refuse(parse, [*required, flag])
+                    )
 
     def test_history_spacing_is_the_engines(self):
         # The server leaves --cache-history-spacing out at its default, so that
@@ -751,6 +799,155 @@ class ServeOptionsTests(unittest.TestCase):
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
+
+        def native(parsed):
+            return api._native_command(parsed, parsed.model_root)
+
+        # The engine resolves the contended floor's GPU-family default itself;
+        # a given floor reaches it as given.
+        self.assertNotIn("--contended-prefill-rows", native(args))
+        rows_args = api.parse_args([*required, "--contended-prefill-rows=128"])
+        self.assertEqual(native(rows_args)[-2:], ["--contended-prefill-rows", "128"])
+
+        # Prefill commands stay within 2 s unless the mode or bound says
+        # otherwise; the engine applies the default itself.
+        self.assertEqual(args.prefill_mode, "bounded")
+        self.assertIsNone(args.prefill_bound_ms)
+        self.assertNotIn("--prefill-mode", native(args))
+        self.assertNotIn("--prefill-bound-ms", native(args))
+        full_args = api.parse_args([*required, "--prefill-mode", "full"])
+        self.assertEqual(native(full_args)[-2:], ["--prefill-mode", "full"])
+        bound_args = api.parse_args([*required, "--prefill-bound-ms", "3000"])
+        self.assertEqual(native(bound_args)[-2:], ["--prefill-bound-ms", "3000"])
+        self.assertNotIn(
+            "--prefill-bound-ms",
+            native(
+                api.parse_args(
+                    [*required, "--prefill-mode", "full", "--prefill-bound-ms", "3000"]
+                )
+            ),
+        )
+        with mock.patch.dict(os.environ, {"SPLASH_PREFILL_BOUND_MS": "1500"}):
+            self.assertEqual(api.parse_args(required).prefill_bound_ms, 1500)
+        # The bound holds each command buffer unless told to hold whole
+        # commands; full mode has no bound to scope.
+        self.assertIsNone(args.prefill_bound_scope)
+        self.assertNotIn("--prefill-bound-scope", native(args))
+        self.assertNotIn(
+            "--prefill-bound-scope",
+            native(api.parse_args([*required, "--prefill-bound-scope", "buffer"])),
+        )
+        command_args = api.parse_args([*required, "--prefill-bound-scope", "command"])
+        self.assertEqual(
+            native(command_args)[-2:], ["--prefill-bound-scope", "command"]
+        )
+        self.assertNotIn(
+            "--prefill-bound-scope",
+            native(
+                api.parse_args(
+                    [
+                        *required,
+                        "--prefill-mode",
+                        "full",
+                        "--prefill-bound-scope",
+                        "command",
+                    ]
+                )
+            ),
+        )
+        with mock.patch.dict(os.environ, {"SPLASH_PREFILL_BOUND_SCOPE": "command"}):
+            self.assertEqual(api.parse_args(required).prefill_bound_scope, "command")
+        for invalid in (
+            ["--prefill-mode", "fast"],
+            ["--prefill-bound-ms", "0"],
+            ["--prefill-bound-ms", "-5"],
+            ["--prefill-bound-ms", "2s"],
+            ["--prefill-bound-ms", "600001"],
+            ["--prefill-bound-scope", "layer"],
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                mock.patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                api.parse_args([*required, *invalid])
+
+    def test_display_stall_bounds_whole_commands_then_halves_to_the_floor(self):
+        package = api.ROOT / "install/models/community/custom-splash"
+        required = [str(package), "--model", "community/custom-splash"]
+
+        def stall_policy(argv):
+            parsed = api.parse_args(argv)
+            return api._shorter_prefill_after_display_stall(parsed, parsed.model_root)
+
+        stall = api.engine_runtime.EngineUnhealthy(
+            "Metal backend is unhealthy: Metal command 117 failed (sparse event 0): "
+            "Impacting Interactivity "
+            "(0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)"
+        )
+
+        def bounds(policy, aborts):
+            """(scope, bound) of each relaunch, None where the policy gives up."""
+            seen = []
+            for _ in range(aborts):
+                relaunch = policy(stall)
+                if relaunch is None:
+                    seen.append(None)
+                    continue
+                command = relaunch()
+                scope = (
+                    command[command.index("--prefill-bound-scope") + 1]
+                    if "--prefill-bound-scope" in command
+                    else "buffer"
+                )
+                bound = (
+                    command[command.index("--prefill-bound-ms") + 1]
+                    if "--prefill-bound-ms" in command
+                    else "2000"
+                )
+                seen.append((scope, bound))
+            return seen
+
+        with mock.patch.object(api, "print_status") as status:
+            policy = stall_policy(required)
+            self.assertIsNone(policy(api.engine_runtime.EngineUnhealthy("GPU is gone")))
+            self.assertEqual(
+                bounds(policy, 5),
+                [
+                    ("command", "2000"),
+                    ("command", "1000"),
+                    ("command", "500"),
+                    None,
+                    None,
+                ],
+            )
+            self.assertEqual(status.call_count, 3)
+            # Whole commands from the start: the first abort halves already.
+            command_policy = stall_policy(
+                [*required, "--prefill-bound-scope", "command"]
+            )
+            self.assertEqual(
+                bounds(command_policy, 3),
+                [("command", "1000"), ("command", "500"), None],
+            )
+            full = stall_policy([*required, "--prefill-mode", "full"])
+            self.assertIsNone(full(stall))
+            # An engine started later takes the GPU share set by then.
+            share = 75
+            parsed = api.parse_args(required)
+            relaunch = api._shorter_prefill_after_display_stall(
+                parsed, parsed.model_root, lambda: share
+            )(stall)
+            for share in (75, 50):
+                command = relaunch()
+                self.assertEqual(command[command.index("--gpu-share") + 1], str(share))
+            # A family that takes video keeps its video bytes in the next engine.
+            video = mock.Mock(max_pixel_bytes=123456)
+            command = api._shorter_prefill_after_display_stall(
+                parsed, parsed.model_root, video_format=video
+            )(stall)()
+            self.assertEqual(command[command.index("--max-video-bytes") + 1], "123456")
+            self.assertNotIn("--max-video-bytes", relaunch())
 
     def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
         """A relaunch after POST /v1/gpu-share starts with the share it

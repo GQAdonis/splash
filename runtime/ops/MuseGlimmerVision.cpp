@@ -125,7 +125,8 @@ uint64_t MuseGlimmerVision::scratchBytes(const VisionLayout &layout, uint32_t ma
 // them.
 MuseGlimmerVision::MuseGlimmerVision(metal::MetalBackend &backend, const VisionWeights &model,
                                      uint32_t maximumPatches)
-    : backend_(backend), model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()) {
+    : backend_(backend), model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()),
+      attention_(backend.capabilities()) {
   // Its layout, patches and scratch's size first, then its weights.
   static_cast<void>(scratchBytes(model.layout, maximumPatches));
   requireWeights(model);
@@ -207,7 +208,7 @@ void MuseGlimmerVision::encode(CommandGraph &graph, ImageGrid grid, const MetalB
     graph.add("muse_glimmer_vision_rope", {queryKey, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)},
               {tokens, 1, 1});
     for (const Run &attention : museGlimmerAttendsWhole(index, layout.depth) ? whole : windows)
-      DenseAttention::add(graph, attention.tensors, heads, head, attention.rows, scale);
+      attention_.add(graph, attention.tensors, heads, head, attention.rows, scale);
     dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
     Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
     for (uint32_t first = 0; first < tokens; first += kMlpRows) {

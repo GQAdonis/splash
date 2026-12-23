@@ -134,6 +134,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // The most rows of its decode steps (ExecutionLimits::stepRows), and the
   // rows every tensor their plans store rows in holds (model::stepStorageRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  // The largest rank of the LoRA adapter its weights carry, zero without one:
+  // a family that applies adapters plans its fp32 low-rank scratch rows by it.
+  uint32_t loraRank = 0;
   [[nodiscard]] constexpr uint32_t stepStorageRows() const noexcept { return model::stepStorageRows(stepRows()); }
   // The format of the sparse MoE blocks' routers, which their plans follow
   // (ops::moeRouterFormat).
@@ -790,6 +793,8 @@ protected:
         if (streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
         layers.addPrefillExperts(steps[at], index);
       }
+      // Leave space for display work between long prefill layers on Apple7/8.
+      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
     if (range.end != geometry_.layers) return outputs;
@@ -972,7 +977,7 @@ template <class Layout, class Layer>
                                                          uint32_t prefillChunks);
 template <class Layout>
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Layout &, const QwenTargetGeometry &, uint32_t,
-                                                            uint64_t) {
+                                                            uint64_t, bool) {
   return {};
 }
 // The attention workspace a target of its layout's steps take: a prompt

@@ -32,6 +32,7 @@
 #include "TestLanes.hpp"
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/CommandGraph.hpp"
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/Model.hpp"
 #include "model/ModelDescriptor.hpp"
@@ -45,6 +46,7 @@
 #include "ops/LaneRows.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
+#include "ops/RoPE.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -64,6 +66,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -81,6 +84,7 @@ using splash::test::checkedLanes;
 // which no release check runs on. Zero cores is a device that reports none,
 // planned at kAssumedGpuCores (32) on every family, so Apple9's alone.
 constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
+    {7, 0}, {7, 8}, {7, 16}, {7, 24}, {7, 32}, {8, 10}, {8, 19}, {8, 38},
     {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},  {9, 60},  {9, 80},
     {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {10, 64}, {10, 80}, {11, 12}, {11, 20}};
 
@@ -203,6 +207,8 @@ public:
     for (const std::string &name : {plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline()})
       if (!name.empty()) names_.try_emplace(name, where);
     if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16), where);
+    // Apple7/8's register tile reads the table in fp32 (LinearConfig::fp32Table).
+    if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16F), where);
     if (plan.stepSplits()) names_.try_emplace("attention_step_splits", where);
   }
   // A relative attention plan's (ops::RelativeAttention) kernel, and of a
@@ -271,11 +277,16 @@ private:
            const Projection *gate) const {
     const Projection twin = twinOf(p, plan);
     const std::optional<Projection> gateTwin = gate ? std::optional(twinOf(*gate, plan)) : std::nullopt;
-    LinearWorkload workload = plan.workload();
-    workload.matrix = {twin.outputSize, twin.inputSize};
     const metal::MetalBuffer &b = buffer_;
-    linear.add(graph, {b, b, b, b, {b, b, b, b, b}}, twin,
-               Linear::plan(workload, plan.configuration(), plan.destination()), gateTwin ? &*gateTwin : nullptr);
+    // Each pass of a plan of two (Apple7/8's decode steps of 33-56 rows, LinearPlan::passes) as Linear::add runs it.
+    const auto addPass = [&](const LinearPlan &step) {
+      LinearWorkload workload = step.workload();
+      workload.matrix = {twin.outputSize, twin.inputSize};
+      linear.add(graph, {b, b, b, b, {b, b, b, b, b}}, twin,
+                 Linear::plan(workload, step.configuration(), step.destination()), gateTwin ? &*gateTwin : nullptr);
+    };
+    if (plan.passes().empty()) addPass(plan);
+    else for (const LinearPlan &pass : plan.passes()) addPass(pass);
   }
   // `p` over the one buffer: a segment of one column tile, or on the bf16
   // prefill tile of its own whole column tiles, as many as its planes and the
@@ -437,6 +448,7 @@ std::string describe(const LinearPlan &plan) {
        << c.oneGateUpPass << " sixteen " << c.sixteenRows << " storage " << plan.storageRows() << " input "
        << unsigned(plan.input()) << " scratch " << s.input << "/" << s.sums << "/" << s.partials << "/"
        << s.counters << "/" << s.rotated << " gate " << plan.gateScratchBytes();
+  for (const LinearPlan &pass : plan.passes()) line << " pass " << pass.workload().rows << ": " << describe(pass);
   return line.str();
 }
 
@@ -851,7 +863,8 @@ void narrowMoeSteps() {
 // (MoeConfig::chainedPasses): on Apple9 a decode step of up to the decode
 // tiles' 64 rows, on 32-row tiles and on 8-row ones up to 32 rows; on Apple10
 // and Apple11 any step of up to MoeCalibration::matrixChainedRows rows, of grid
-// lookup experts up to gridChainedRows. Other steps run them apart.
+// lookup experts up to gridChainedRows. Other steps, and every step on Apple7/8,
+// whose MMA tiles have no chained kernel, run them apart.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -866,7 +879,7 @@ void chainedMoeSteps() {
           for (uint32_t rows = 1; rows <= 2 * most; ++rows) {
             const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
             const bool chains =
-                rows <= most && (family >= 10 || (step == StepKind::Decode &&
+                family >= 9 && rows <= most && (family >= 10 || (step == StepKind::Decode &&
                                                   (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
             test::require(c.chainedPasses == chains,
                           std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
@@ -912,6 +925,39 @@ void matrixMoeSteps() {
   }
 }
 
+// A model with trellis (oQh) blocks plans every MoE block on one shape, whose
+// decode steps' 8-row tiles become 16-row ones (selectMoe). Apple7/8's MMA
+// passes have 8- and 32-row kernels only, so the blocks of such a model run on
+// the staged tiles, as upstream's do; without trellis blocks the plans keep
+// their MMA tiles.
+void trellisMoeTiles() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
+      for (const bool trellis : {false, true}) {
+        MoeShape shape = f.moeBlockShape();
+        // Trellis blocks come with one shared slice, as every target of oQh experts has (MoePlan's 16-row passes).
+        if (trellis && shape.sharedSlices != 1) continue;
+        shape.trellisExperts = trellis;
+        for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
+          for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
+            const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
+            const bool mmaTile = c.expertTile == MoeExpertTile::M8 || c.expertTile == MoeExpertTile::M32;
+            test::require(c.ggufTile != MoeGgufTile::Mma || (mmaTile && !trellis),
+                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
+                              (trellis ? " with trellis blocks" : "") + ": " + std::to_string(rows) +
+                              " rows plan MMA passes on " + std::to_string(unsigned(c.expertTile)) +
+                              "-row tiles, which have no kernel");
+            if (!trellis && family < 9)
+              test::require(c.ggufTile == MoeGgufTile::Mma, std::string(f.family) +
+                                                                ": an Apple7/8 plan without trellis blocks left its MMA tiles");
+          }
+      }
+    });
+  }
+}
+
 // A MoE step's router lies its grid with the row tiles on x (FloatPlan::rowsFirst) from
 // 2.5 MiB of rows on the Apple9 GPUs measured, of up to ten cores, whatever the
 // router's format and the step: from 640 rows of 2048 inputs, 512 of 2560 and
@@ -944,6 +990,7 @@ std::string describe(const MoePlan &plan) {
        << (c.downColumnTiles > 1 ? " down " + std::to_string(c.downColumnTiles) : "") << " tiles "
        << plan.maximumTiles() << " workspace";
   for (const auto field : kMoeWorkspaceFields) line << " " << plan.workspace().*field;
+  if (c.ggufTile == MoeGgufTile::Mma) line << " mma";
   return line.str();
 }
 std::string describe(const MoeWorkspace &workspace) {
@@ -1777,13 +1824,18 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   const Linear &linear = plans.decodeLinear();
   // The matrix tile's kernels are named by its row groups' rows and whether a plan walks more than one
   // (matrixRowGroups), whose count alone grows with the plan's past them.
-  const auto tile = [](const LinearPlan &plan) {
+  const auto height = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
     const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister;
     const MatrixRowGroups groups = matrixRowGroups(plan.workload().rows);
     return uint32_t(t) << 8 | (t == LinearTile::GgufMatrix ? groups.rows + (groups.groups > 1)
                                : named                      ? plan.storageRows()
                                                             : 0);
+  };
+  const auto tile = [&](const LinearPlan &plan) {
+    const std::span<const LinearPlan> passes = plan.passes();
+    return passes.empty() ? uint64_t{height(plan)}
+                          : uint64_t{height(passes.front())} << 32 | height(passes.back()) | uint64_t{1} << 63;
   };
   std::vector<UnitFormats> units;
   for (const FormatSet &set : formatSets()) {
@@ -2061,6 +2113,36 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 // ---- Golden file ----------------------------------------------------------
 
+void ropeSelections() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const bool precise = plans.calibration().simdgroupMma;
+    const std::string suffix = family < 9 ? "_precise" : "";
+    const auto check = [&](std::string_view selected, const char *upstream) {
+      test::require(selected == upstream + suffix,
+                    "Apple" + std::to_string(family) + " selected " + std::string(selected) + " for " + upstream);
+    };
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, false, precise), "rope_build_tables");
+    check(RoPE::tablePipeline(64, false, precise), "rope_build_tables_p64");
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, true, precise), "rope_build_tree_tables");
+    check(RoPE::tablePipeline(64, true, precise), "rope_build_tree_tables_p64");
+    check(RoPE::draftRangePipeline(precise), "rope_build_draft_range_tables");
+    check(BlockIndexer::poolPipeline(false, precise), "block_indexer_pool");
+    check(BlockIndexer::poolPipeline(true, precise), "block_indexer_pool_tree");
+  }
+}
+
+void repackSelections() {
+  for (const auto [family, cores] : kDevices) {
+    const GpuClass gpu = device(family, cores).gpuClass();
+    const std::string suffix = family < 9 ? "_apple7_8" : "";
+    test::require(metal::ggufRepackPipeline(gpu) == "gguf_repack" + suffix,
+                  "wrong GGUF repack pipeline for Apple" + std::to_string(family));
+    test::require(metal::expertLoadPipeline(gpu) == "moe_expert_load" + suffix,
+                  "wrong expert load pipeline for Apple" + std::to_string(family));
+  }
+}
+
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
   for (const auto [family, cores] : kDevices) {
@@ -2174,6 +2256,11 @@ int main(int argc, char **argv) {
       throw std::runtime_error(std::to_string(differ.size()) + " of " + std::to_string(computed.groups().size()) +
                                " selection groups differ from the golden");
     }
+    ropeSelections();
+    std::cout << "PASS kernel selection: only Apple7/8 select the precise RoPE pipelines\n";
+    repackSelections();
+    std::cout << "PASS kernel selection: only Apple7/8 select the shader validation variants for GGUF repacks and "
+                 "expert loads\n";
     int8ActivationsOff();
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";
@@ -2191,6 +2278,10 @@ int main(int argc, char **argv) {
                  "chained up to the calibration's rows; on Apple9 one of up to 8 rows reads them in place and one of "
                  "9 to 16 gathers them onto 8-row tiles, a decode step's passes chained up to 64 rows, up to 32 on "
                  "8-row tiles, on "
+              << std::size(kDevices) << " devices\n";
+    trellisMoeTiles();
+    std::cout << "PASS kernel selection: a MoE plan takes MMA passes only on 8- and 32-row tiles and without trellis "
+                 "blocks, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)

@@ -7,6 +7,7 @@
 #include "model/Model.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -663,8 +664,15 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
         .field("waiting_mask", scheduler.waitingMask)
         .field("terminal", scheduler.terminal)
         .field("prefill_batches", scheduler.prefillBatches)
-        .field("prefill_rows", scheduler.prefillRows)
-        .field("decode_batches", scheduler.decodeBatches);
+        .field("prefill_rows", scheduler.prefillRows);
+    if (scheduler.reportPrefillBound) {
+      w.key("prefill_bound_ms");
+      if (std::isfinite(scheduler.prefillBoundMilliseconds))
+        w.value(scheduler.prefillBoundMilliseconds);
+      else
+        w.null();
+    }
+    w.field("decode_batches", scheduler.decodeBatches);
     w.object("decode_batches_by_width", [&] {
       for (uint32_t width = 1; width <= lanes; ++width)
         w.key("b" + std::to_string(width)).value(scheduler.decodeBatchesByWidth[width - 1]);

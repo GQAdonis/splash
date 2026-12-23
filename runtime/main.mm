@@ -1,3 +1,4 @@
+#include "AppleSevenEight.hpp"
 #include "AwakeClock.hpp"
 #include "LegacyWeightCache.hpp"
 #include "StderrLine.hpp"
@@ -161,7 +162,12 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
-      " [--max-concurrent-requests REQUESTS]");
+      " [--max-concurrent-requests REQUESTS]" +
+      (metal::hostUsesApple7Or8()
+           ? " [--ane-ffn-share SHARE] [--ane-ffn-minimum-rows ROWS] [--ane-calibration again]"
+             " [--prefill-mode bounded|full] [--prefill-bound-ms MILLISECONDS]"
+             " [--prefill-bound-scope buffer|command] [--contended-prefill-rows ROWS]"
+           : ""));
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
@@ -241,7 +247,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.maximumImagePatches = arguments.maxImagePatches;
   config.resources.maximumVideoBytes = arguments.maxVideoBytes;
   config.resources.idleReleaseSeconds = arguments.idleReleaseSeconds;
-  config.resources.aneFfn.enabled = arguments.neuralEngine;
+  config.resources.aneFfn =
+      arguments.neuralEngine
+          ? engine::AneFfnSetting::fromGiven(arguments.aneFfnShare, arguments.aneFfnMinimumRows)
+          : engine::AneFfnSetting{.enabled = false};
   config.resources.aneFfn.recalibrate = arguments.recalibrateAne;
   config.resources.relaunchContext = arguments.relaunchContext;
   config.resources.pleMemory = arguments.pleMemory;
@@ -257,6 +266,9 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
+  config.nativeLoop.engine.prefillCommandMilliseconds = arguments.prefillCommandMilliseconds;
+  config.nativeLoop.engine.prefillBoundPerBuffer = arguments.prefillBoundPerBuffer;
+  config.nativeLoop.engine.contendedPrefillRows = arguments.contendedPrefillRows;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   return config;
 }
@@ -331,7 +343,7 @@ int serveNative(int argc, char **argv) {
 
   std::unique_ptr<engine::ServingRuntime> runtime;
   try {
-    const engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    const engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv, metal::hostUsesApple7Or8());
     pressureMonitor.emplace(transport.controlNotifier());
     engine::StartupRetryWindow recovery(supervision::kStartRetryWindow);
     bool reportedRecoveryWait = false;

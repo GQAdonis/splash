@@ -246,7 +246,9 @@ void requireUpdates(const CommandGraph &graph, std::initializer_list<std::string
                     const std::string &label, bool finalProjectionUpdated = true) {
   auto next = expected.begin();
   for (const auto &dispatch : graph.dispatches()) {
-    const std::string &name = dispatch.pipelineName;
+    // Apple7/8's kernels (lora_tile_mma_*) stand in for lora_tile_*.
+    std::string name = dispatch.pipelineName;
+    if (name.starts_with("lora_tile_mma_")) name.erase(sizeof("lora_tile_") - 1, sizeof("mma_") - 1);
     if (name.starts_with("lora_tile_")) {
       if (next == expected.end() || name != *next++) return fail(label + ": unexpected update " + name);
     } else if (name.find("_lora") != std::string::npos && !name.starts_with("gguf_float")) {
@@ -302,7 +304,9 @@ void checkUpdate(const std::vector<uint16_t> &plain, const std::vector<uint16_t>
     square += want.value[i] * want.value[i];
   }
   const double slope = square ? product / square : 1.0;
-  if (!(std::fabs(slope - 1.0) <= 0.01)) fail(label + ": the outputs follow the corrections at slope " + std::to_string(slope));
+  // One row's 192 outputs scatter it by 0.005 (a standard deviation over ten seeds on an M1 Max).
+  const double tolerance = uint64_t{rows} * columns < 256 ? 0.02 : 0.01;
+  if (!(std::fabs(slope - 1.0) <= tolerance)) fail(label + ": the outputs follow the corrections at slope " + std::to_string(slope));
 }
 
 // A copy of `p` without its update.
@@ -321,8 +325,9 @@ void checkPlan(MetalBackend &backend, const Linear &linear, const LinearPlan &pl
   const std::vector<uint16_t> plain = run(backend, linear, plan, withoutUpdate(p), x, residual, label);
   const std::vector<uint16_t> updated = run(backend, linear, plan, p, x, residual, label);
   checkUpdate(plain, updated, corrections(p, update, x, w.rows), residual, w.rows, p.outputSize, label);
-  // The rows in reverse order take the same values: a row's result depends on no other row's place in the step.
-  if (w.rows < 2) return;
+  // The rows in reverse order take the same values: a row's result depends on no other row's place in the step,
+  // but in a plan of two passes, whose tiles sum a row in orders of their own.
+  if (w.rows < 2 || !plan.passes().empty()) return;
   const auto reversed = [&](const std::vector<float> &v, uint32_t width) {
     std::vector<float> r(v.size());
     for (uint32_t row = 0; row < w.rows && !v.empty(); ++row)
@@ -337,10 +342,14 @@ void checkPlan(MetalBackend &backend, const Linear &linear, const LinearPlan &pl
       fail(label + ": row " + std::to_string(row) + " takes other values in row " + std::to_string(w.rows - 1 - row));
 }
 
+// Apple7/8's register tile reads an fp32 table (LinearConfig::fp32Table); main sets it from the device.
+bool fp32RegisterTable = false;
+
 LinearConfig config(LinearTile tile, uint32_t splits) {
   LinearConfig c;
   c.tile = tile;
   c.splits = splits;
+  c.fp32Table = fp32RegisterTable && tile == LinearTile::GgufRegister;
   return c;
 }
 
@@ -357,6 +366,8 @@ void updates(MetalBackend &backend, const Linear &linear) {
       // A decode step's every row count of one lane's verify block, 1 to 16, and of several lanes' together.
       for (const uint32_t rows : {1u, 2u, 3u, 5u, 7u, 8u, 13u, 16u, 24u, 64u, 80u, 128u}) {
         if (!every && rows > 16 && rows != 64) continue;
+        // Apple7/8's staged tiles stop at 32 rows.
+        if (linear.calibration().simdgroupMma && rows > kMaximumMmaStagedRows) continue;
         for (const uint32_t splits : {1u, 4u})
           checkPlan(backend, linear, Linear::plan({{N, K}, rows, epilogue}, config(LinearTile::GgufStaged, splits),
                                                   FloatOutput::BFloat16),
@@ -389,6 +400,17 @@ void updates(MetalBackend &backend, const Linear &linear) {
       for (const uint32_t rows : {1u, 5u, 16u, 200u})
         checkPlan(backend, linear, linear.plan(p, rows, epilogue), p, update,
                   "device plan " + kind + " rows " + std::to_string(rows));
+      // A decode step's own plans past 32 rows, which Apple7/8 run in two passes (LinearPlan::passes): one update
+      // over both.
+      const std::mt19937 inputs = rng; // the checks after these draw the values they draw without them
+      const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+      for (const uint32_t rows : {33u, 40u, 56u}) {
+        const LinearPlan plan = decode.plan(p, rows, epilogue);
+        if (linear.calibration().simdgroupMma && quant_register_tensor(f, K) && plan.passes().size() != 2)
+          fail("decode plan " + kind + " rows " + std::to_string(rows) + ": not two passes");
+        checkPlan(backend, decode, plan, p, update, "decode plan " + kind + " rows " + std::to_string(rows));
+      }
+      rng = inputs;
     }
   }
   section("update: one tensor, Q4_K, af4g64 and IQ2_XXS, plain and residual, on the staged and matrix tiles at 1-128 "
@@ -510,7 +532,8 @@ void zeroUpdate(MetalBackend &backend, const Linear &linear) {
             if (tail != updated.end())
               fail(label + ": standalone tile wrote padding row " + std::to_string((tail - updated.begin()) / N));
           };
-          check(LinearTile::GgufStaged, "staged");
+          if (!linear.calibration().simdgroupMma || rows <= kMaximumMmaStagedRows)
+            check(LinearTile::GgufStaged, "staged");
           if (linear.calibration().matmulLanes == MatmulLanes::Quads) check(LinearTile::GgufMatrix, "matrix");
         }
   }
@@ -633,9 +656,15 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
         !intermediateRows.intact() || !output.intact())
       fail(label + ": a write past a buffer");
     const std::vector<uint16_t> h = intermediateRows.halves(), y = output.halves();
-    // The plain plans' sums of gate and up.
+    // The plain plans' sums of gate and up. On Apple7/8 the up's are its up-with-gate plan's tile's: at one and two
+    // rows that is the register tile, whose fp32 tables sum in another order than the plain plan's column tile, past
+    // a bf16 unit where a row cancels (gate only, rows 1, up 49: -0.000118 on the column tile, -0.000100 on it).
+    const LinearPlan upSums = linear.calibration().simdgroupMma
+        ? Linear::plan({{intermediate, hidden}, rows, LinearEpilogue::None},
+                       linear.plan(plainUp, rows, LinearEpilogue::UpWithGate).configuration(), FloatOutput::BFloat16)
+        : linear.plan(plainUp, rows);
     const std::vector<uint16_t> g0 = run(backend, linear, linear.plan(plainGate, rows), plainGate, x, {}, label),
-                                u0 = run(backend, linear, linear.plan(plainUp, rows), plainUp, x, {}, label);
+                                u0 = run(backend, linear, upSums, plainUp, x, {}, label);
     const Corrections dg = corrections(gate, gateUpdate, x, rows), du = corrections(up, upUpdate, x, rows);
     const auto g1 = gateScratch.halves();
     if (gate.lora)
@@ -1062,7 +1091,9 @@ void wideUpdate(MetalBackend &backend, const Linear &linear, float odd) {
   target.attentionInput = &p;
   model::QwenTargetWeightsBase weights;
   model::attachLoraAdapter(backend, std::span(&target, 1), directory.path(), {rank, 1.0f}, weights, false, {});
-  for (const LinearPlan &plan : {Linear::plan({{N, K}, 64, LinearEpilogue::None}, config(LinearTile::GgufStaged, 1),
+  // The staged tiles' most rows: Apple7/8's stop at 32.
+  const uint32_t staged = linear.calibration().simdgroupMma ? kMaximumMmaStagedRows : 64;
+  for (const LinearPlan &plan : {Linear::plan({{N, K}, staged, LinearEpilogue::None}, config(LinearTile::GgufStaged, 1),
                                              FloatOutput::BFloat16),
                                  linear.plan(p, 200, LinearEpilogue::None)}) {
     const uint32_t rows = plan.workload().rows;
@@ -1379,6 +1410,7 @@ int main(int argc, char **argv) {
     try {
       MetalBackend backend(argv[1]);
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+      fp32RegisterTable = linear.calibration().simdgroupMma;
       updates(backend, linear);
       zeroUpdate(backend, linear);
       rounding(backend, linear);

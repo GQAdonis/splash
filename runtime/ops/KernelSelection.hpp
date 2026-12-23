@@ -29,6 +29,10 @@ struct UnitFormats final {
   // one-pass kernels take, and the staged tile's where it is rotated PQ2_0
   // (decodeInt8Takes).
   bool oneFormat = false;
+  // Every quantized segment is an MLX affine one (af4g64): Apple7/8's register tile splits such units by
+  // kApple7AffineRegisterLaw, and keeps a pair of one in two passes past two table tiles (17408 x 5120 takes 2-4%
+  // longer in one at three and four on an M1 Max).
+  bool affine = false;
   // One projection of several quantized tensors into bf16 rows, which the fused
   // kernels run in a dispatch, but for tensors side by side, which keep the
   // plan of one alone (Projection::sideBySide); a shape does not tell
@@ -95,6 +99,19 @@ struct SplitChoice final {
 [[nodiscard]] LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations,
                                             StepKind step, LinearWorkload workload, const UnitFormats &unit,
                                             std::span<const UnitFormats> pairTensors = {});
+// The most rows of a decode step that Apple7/8 run as two plans where the
+// register tile takes the unit (decodePassRows).
+inline constexpr uint32_t kApple7DecodePassRows = 56;
+// The rows of the first of the two plans a plan of `workload` of `step`'s work
+// runs as (Linear::plan, LinearPlan::passes), the second's the rest; 0 where
+// one plan computes every row: Apple7/8's decode steps of 33 to
+// kApple7DecodePassRows rows on a quantized unit the register and column tiles
+// take (no leading-input views, no float-only units, no segmented epilogues, no
+// multi-segment or float gate, and at most three bf16 plain quantized
+// segments), as the plans of 32 rows and of the rest.
+[[nodiscard]] uint32_t decodePassRows(const KernelCalibration &calibration, StepKind step, LinearWorkload workload,
+                                      const UnitFormats &unit, const Projection *projection = nullptr,
+                                      const Projection *gate = nullptr) noexcept;
 // An oQh projection's configuration (Linear::plan): the matrix tile, split by
 // its law at `bits16` up to a decode tile's rows.
 [[nodiscard]] LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkload workload,

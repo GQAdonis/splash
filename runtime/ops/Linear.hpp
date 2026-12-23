@@ -17,11 +17,13 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 
 namespace splash::ops {
 
-// The instance of kernel `name` that writes `destination`: a plain decode
-// kernel's fp32 instance is "<name>_f32".
+// The instance of kernel `name` that writes `destination`: the plain decode
+// and MMA prefill kernels' fp32 instances are "<name>_f32".
 [[nodiscard]] inline std::string kernelInstance(std::string_view name, FloatOutput destination) {
   return std::string(name) + (destination == FloatOutput::Float32 ? "_f32" : "");
 }
@@ -110,11 +112,11 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // a plan of any rows in row groups of 48 and 32 walked beside its column tiles
 // (prefillWholeGroups).
 // GgufRegister: the exact register tile on bf16 8x8 matrix operations
-// (Apple9), over an activation table, all the plan's rows in one threadgroup,
-// up to kMaximumRegisterRows, optional K splits.
-// GgufPrefillInt8: a prefill chunk's plans past one row group of weights in
-// the formats it decodes (quant_prefill_int8_format: MLX affine 4-, 5- and
-// 8-bit g64 and Q8_0) in int8 activations, quantized per row
+// (Apple9; Apple7/8 on half weights and fp32 activations), over an activation
+// table, all the plan's rows in one threadgroup, up to kMaximumRegisterRows,
+// optional K splits.
+// GgufPrefillInt8: a prefill chunk's plans past one row group of MLX affine
+// 4- and 5-bit g64 and Q8_0 weights (quant_prefill_int8_format) in int8 activations, quantized per row
 // and 64-input group into the scratch table, against the weights' exact codes
 // (kernels/prefill/gguf_prefill_int8.metal); not exact, unsplit, the prefill
 // tile's storage rows, no gate/up pair: it has no gate pass.
@@ -138,6 +140,8 @@ enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPre
 // plan and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
+// The quantized segments one fused decode or column dispatch runs.
+inline constexpr size_t kFusedSegments = std::extent_v<decltype(GgufDecodeFusedParams::cols)>;
 // Whether the staged tile runs K in `splits` partitions: each of whole pairs
 // of its steps of GGUF_STAGED_STEP inputs, so that every one starts on an even
 // step, whose weights go to the first of the tile's two stages
@@ -230,6 +234,8 @@ inline constexpr uint32_t kMaximumPairRows = 32;
 // row up to 32 rows; a plan of more runs row groups of them (int8RowGroups,
 // kernels/shared/gguf_linear.metal).
 inline constexpr uint32_t kMaximumInt8Rows = 32;
+// Apple7/8's staged MMA tile holds 8, 16, 24 or 32 rows.
+inline constexpr uint32_t kMaximumMmaStagedRows = 32;
 // The staged tile that holds `rows` rows of one row group, the fewest whole
 // fragments of the device's matmul: on Apple10 and Apple11, which compute 16
 // rows at once, 8 rows or whole 16, so that 24 rows run the 32-row tile and 40
@@ -346,7 +352,8 @@ struct LinearWorkload final {
 struct LinearConfig final {
   LinearTile tile = LinearTile::GgufStaged;
   // Cross-threadgroup K partitions for GgufStaged, GgufRegister, GgufColumn
-  // and GgufMatrix, a power of two up to kMaximumSplits; GgufPrefill uses one.
+  // and GgufMatrix, a power of two up to kMaximumSplits; GgufPrefill uses one
+  // but on Apple7/8, whose MMA prefill tile splits too.
   uint32_t splits = 1;
   static constexpr uint32_t kMaximumSplits = 16;
   // GgufStaged: each column tile starts its walk over its K partition at its
@@ -357,11 +364,19 @@ struct LinearConfig final {
   // dispatch whose simdgroups each stage both tensors' 32 columns
   // (gguf_decode_pq20_m<rows>_gate_up), instead of a gate pass and an up pass;
   // a GgufColumn gate/up always, in any format that both share.
+  // With fp32Table (Apple7/8's register tile): one dispatch of both tensors'
+  // K partitions (gguf_decode_sgf_<format>_l<lanes>_gu).
   bool oneGateUpPass = false;
+  // GgufRegister on Apple7/8: the F32 instances read Table16F, whose fp32
+  // values enter their MMA without the widening a bf16 table costs.
+  bool fp32Table = false;
   // GgufStaged plan of at most 8 rows: the 16-row tile (LinearPlan::
   // storageRows), whose padding rows it computes and discards, instead of the
   // 8-row tile.
   bool sixteenRows = false;
+  // GgufStaged prefill chunk of 17 to 24 rows on Apple7/8: the 24-row MMA
+  // tile, three matrix operations a step where the 32-row tile runs four.
+  bool twentyFourRows = false;
   // GgufStaged in bf16 activations, a gate/up pair in two passes: the tiles and
   // row groups of whole 8 rows (stagedRowGroups), the device's
   // (ProjectionCalibration::fineStagedRows).
@@ -372,6 +387,12 @@ struct LinearConfig final {
   // (gguf_decode_int8_pq20_m<rows>*) at the plan's storage rows, splits,
   // spread and passes.
   bool decodeInt8 = false;
+  // GgufPrefill on Apple7/8, whose MMA tiles read and write the chunk's rows
+  // alone (gguf_mma::prefill_tile): the plan's storage rows are its rows, not
+  // whole prefill tiles (prefillStorageRows), so that a decode step of 33 to 64 rows
+  // (three or four lanes' trees) runs the prefill tile within the decode
+  // arena's rows.
+  bool mmaPrefill = false;
   [[nodiscard]] constexpr bool validSplits() const noexcept {
     return splits && splits <= kMaximumSplits && !(splits & (splits - 1));
   }
@@ -429,13 +450,18 @@ struct LinearScratchSize final {
 // tile quantizes its rows into, for a next plan over the same rows (a SwiGLU's
 // up after its gate).
 enum class LinearInput : uint8_t {
-  Plain,    // bf16 [rows][K]
-  Table16,  // the register tile's table, sums per 16 and 32 inputs (kernels/common/gguf_sgmatrix.h)
-  Int8,     // int8 codes, scales per row and 64 inputs (Int8Rows, kernels/common/int8_activations.h)
+  Plain,     // bf16 [rows][K]
+  Table16,   // the register tile's table, sums per 16 and 32 inputs (kernels/common/gguf_sgmatrix.h)
+  Int8,      // int8 codes, scales per row and 64 inputs (Int8Rows, kernels/common/int8_activations.h)
+  Table16F,  // Table16's layout of fp32 values: Apple7/8's register tile (LinearConfig::fp32Table)
 };
+[[nodiscard]] constexpr bool isTable16(LinearInput layout) noexcept {
+  return layout == LinearInput::Table16 || layout == LinearInput::Table16F;
+}
 // Scratch bytes a producer writes for `rows` rows of `width` inputs.
-[[nodiscard]] constexpr uint64_t tableBytes(uint32_t width, uint64_t rows) noexcept {
-  return uint64_t{width} * rows * 2;
+[[nodiscard]] constexpr uint64_t tableBytes(uint32_t width, uint64_t rows,
+                                            LinearInput layout = LinearInput::Table16) noexcept {
+  return uint64_t{width} * rows * (layout == LinearInput::Table16F ? 4 : 2);
 }
 [[nodiscard]] uint64_t tableSumsBytes(LinearInput layout, uint32_t width, uint64_t rows) noexcept;
 // Throws unless `scratch` holds the `layout` table a producer writes for `rows`
@@ -444,7 +470,7 @@ enum class LinearInput : uint8_t {
 // writes.
 void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint32_t width, uint32_t rows);
 // The kernel name suffix of a producer that writes the `layout` table:
-// "_table16", or none for Plain.
+// "_table16", "_table16f", or none for Plain.
 [[nodiscard]] const char *tableSuffix(LinearInput layout) noexcept;
 // The scratch table currently holds `source` in `layout`. Plain means the
 // scratch describes nothing. Producers return it, consumers accept it and
@@ -468,8 +494,17 @@ public:
   // projection prepares its table from the rotated rows itself
   // (LinearGguf.cpp), so its producer writes plain rows.
   [[nodiscard]] LinearInput input() const noexcept;
+  // The table the plan's register tile reads, Plain for the other tiles: the
+  // producer's (input()) or, rotated, the one the plan prepares itself.
+  [[nodiscard]] LinearInput table() const noexcept;
   [[nodiscard]] LinearScratchSize scratchSize() const noexcept;
   [[nodiscard]] uint64_t gateScratchBytes() const noexcept;
+  // A plan of two passes (decodePassRows): the plans of its first rows, which
+  // store those rows alone, and of the rest, each the plan of a step of that
+  // many rows, which Linear::add runs on views of their rows; none for a plan
+  // of one pass. A plan of passes reads plain rows, each pass preparing its
+  // own table, and its configuration() is its first pass's.
+  [[nodiscard]] std::span<const LinearPlan> passes() const noexcept;
   // The plan's tile and configuration over its rows without its epilogue:
   // the sums a kernel after it adds a LoRA update to (Linear::add). A tile
   // takes the same rows whatever its epilogue.
@@ -478,6 +513,7 @@ public:
 private:
   friend class Linear;
   LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination = FloatOutput::BFloat16);
+  LinearPlan(LinearPlan first, LinearPlan rest);
   // An oQh projection's plan, rotated in blocks of `block` inputs.
   LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination, uint32_t block);
   // Throws unless the tile takes the workload and the splits (LinearGguf.cpp).
@@ -487,6 +523,7 @@ private:
   FloatOutput destination_;
   // The plan's projection multiplies the rotated input (InputRotation).
   bool rotated_ = false;
+  std::shared_ptr<const std::vector<LinearPlan>> passes_;
   // Its projection is oQh (Projection::isTrellis), rotated in blocks of block_
   // inputs: its scratch holds the rotated rows and their block sums
   // (trellisRotatedBytes) and, split on the matrix tile, partials and a
@@ -591,6 +628,11 @@ public:
   // the int8 prefill tile on the shape's formats, its codes and scales of
   // `rows` rows.
   [[nodiscard]] LinearScratchSize scratchSize(ProjectionShape shape, uint32_t rows) const;
+  // The split partials and counters of the plans of up to `rows` rows of a
+  // projection of `shape` on the 64-row MMA prefill tile, where the device
+  // splits it (Apple7/8, ProjectionCalibration::prefillSplits); none
+  // elsewhere.
+  [[nodiscard]] LinearScratchSize prefillSplitScratchSize(ProjectionShape shape, uint32_t rows) const;
   // How a float projection of `rows` rows of `segment` (QuantizedSegment::isFloat) runs on this device
   // (selectFloatPlan), asked at the rows it projects by every caller of addGgufFloat.
   [[nodiscard]] FloatPlan floatPlan(uint32_t rows, const QuantizedSegment &segment) const noexcept;
@@ -674,6 +716,12 @@ private:
   // scratch's, or for one partition, which reads neither, the output.
   [[nodiscard]] static std::array<metal::MetalBuffer, 2> splitScratch(const LinearBuffers &buffers,
                                                                       uint32_t splits);
+  // One planner for plan(LinearWorkload), plan(LinearWorkload, Projection,
+  // gate) and storageRows(rows, shape), so pass splitting and per-width
+  // selection agree across all three.
+  [[nodiscard]] LinearPlan planUnit(LinearWorkload workload, uint32_t planOutputs, const UnitFormats &unit,
+                                    std::span<const UnitFormats> pairTensors, FloatOutput destination, bool rotated,
+                                    const Projection *projection, const Projection *gate) const;
   // The scratch of every tile a decode plan of the workload may take, the
   // register tile's and the int8 decode tiles' where they take the unit
   // (decodeConfigurations), those of planOutputs columns' workload for a
@@ -688,6 +736,9 @@ private:
                      const Projection *gate) const;
   void addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &buffers,
                       const Projection &projection, const LinearPlan &plan, const Projection *gate) const;
+  // Apple7/8's 64-row MMA prefill tiles (kernels/shared/gguf_linear_mma.metal), which addGgufPrefill runs there.
+  void addGgufPrefillMma(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
+                         const LinearPlan &plan) const;
   void addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers &buffers,
                           const Projection &projection, const LinearPlan &plan) const;
   void addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
@@ -702,8 +753,10 @@ private:
                   const LinearPlan &plan) const;
   void addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
-  void addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &buffers,
-                            const Projection &projection, const LinearPlan &plan) const;
+  void addGgufFloatSegment(metal::CommandGraph &graph, const LinearBuffers &buffers,
+                           const QuantizedSegment &segment, const LinearPlan &plan) const;
+  // Apple7/8's MMA kernels (KernelCalibration::simdgroupMma).
+  [[nodiscard]] bool mma() const noexcept { return calibration_.simdgroupMma; }
   KernelCalibration calibration_;
   Int8Activations int8Activations_;
   StepKind step_;

@@ -417,6 +417,15 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   } catch (const RuntimeResourcesError &error) {
     throw RuntimeBootstrapError(error);
   }
+  auto &engineConfig = config.nativeLoop.engine;
+  const uint32_t family = resources->backend().capabilities().appleGpuFamily;
+  engineConfig.reportPrefillBound = family == 7 || family == 8;
+  if (!engineConfig.reportPrefillBound) {
+    engineConfig.prefillCommandMilliseconds = kUnboundedPrefillCommand;
+    engineConfig.contendedPrefillRows = kDefaultContendedFloorRows;
+  } else if (!engineConfig.contendedPrefillRows) {
+    engineConfig.contendedPrefillRows = defaultContendedFloorRows(family);
+  }
 
   RuntimeBootstrapReport base = reportForPlan(resources->memoryPlan());
   const uint32_t planContext =

@@ -102,6 +102,9 @@ struct Model final {
 // nearest T's least.
 [[nodiscard]] Model refit(Model model, double share, double split);
 
+// Whether a predicted split saves enough time against the GPU alone.
+[[nodiscard]] bool gainsEnough(double split, double gpuAlone) noexcept;
+
 // The ANE's channel units, of the `units` the intermediate channels hold, at
 // which chunks split, at most `maxAneUnits` of them: those at which T, or T a
 // unit either way, is least at its longest (AneFfnCalibration.cpp); none if
@@ -147,7 +150,8 @@ struct ChunkTimings final {
 // start beside other work, or on a GPU whose pace moved, would decide for
 // every later one. Beside it, how many starts in a row the Neural Engine
 // refused a split of the model (ane::Refused, in calibration's timings as in
-// the split's check), kept without a split too: a start whose split serves
+// the split's check, or two steps that gave way to a split that then gains
+// too little), kept without a split too: a start whose split serves
 // keeps its record with none, a record of one refusal calibrates again, and
 // the next refusal leaves kRefusals, the GPU alone, so that a split the
 // Neural Engine refuses each time costs two calibrations at most, not one

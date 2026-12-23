@@ -53,6 +53,14 @@ public:
   // since an evaluation costs the ANE its function's rows. The least is
   // 1.7.0's.
   static constexpr uint32_t kProgramStep = 128, kMinimumRows = 512, kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
+  static constexpr uint32_t kMmaMinimumRows = 128;
+  static constexpr uint32_t kMmaTwoStepRows = 6 * kProgramStep + 1;
+  [[nodiscard]] static constexpr uint32_t minimumFunctionRows(bool mma) noexcept {
+    return mma ? kMmaMinimumRows : kMinimumRows;
+  }
+  [[nodiscard]] static constexpr uint32_t twoStepRows(bool mma) noexcept {
+    return mma ? kMmaTwoStepRows : kTwoStepRows;
+  }
   static_assert(kMaximumRows >= kMinimumRows && (kMaximumRows - kMinimumRows) % kProgramStep == 0,
                 "the functions cover the chunks the split takes");
   // The least rows of a command a split runs in two steps: twice one step's
@@ -137,6 +145,9 @@ public:
   // The units the split moves intermediate channels in, of `layers`, which
   // it takes: the ANE takes from one to all but one of them.
   [[nodiscard]] static uint32_t units(std::span<const SwiGluProjections> layers);
+  // Split-K scratch for the GPU's narrower gate/up projections at every share.
+  [[nodiscard]] static LinearScratchSize prefillScratchSize(const Linear &linear, ProjectionShape gate, uint32_t rows);
+
   // The most channels of the ANE's a function takes on the M3 generation's
   // Neural Engine: they are the only dimension of a function the share sets
   // (AneFfn.cpp), and some Neural Engine compilers refuse a dimension past
@@ -161,7 +172,22 @@ public:
   // choose among them (setRows), so every split of the same shares runs the
   // one program, which the ANE's service compiles once: calibration times
   // the program that serves.
-  [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares);
+  // On Apple7/8 (`mma`), whose programs hold functions of fewer rows too, a
+  // split over `hidden` inputs that takes two steps from `twoSteps` rows
+  // gives up functions until its program binds at most kMostProgramSurfaces:
+  // the halves no such command runs first, then those whose chunks pad least
+  // on the next. No `hidden` counts no surfaces.
+  [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares, bool mma = false,
+                                                                        uint32_t hidden = 0, uint32_t twoSteps = 0);
+  // The most inputs and outputs the functions of one program bind in all. An
+  // M1 Max's compiler (macOS 26.7) takes 255 and refuses 256, whatever the
+  // functions' rows and channels, with an error that names no reason; macOS
+  // 27.3's refuses the same programs (#195).
+  static constexpr uint32_t kMostProgramSurfaces = 255;
+  // What the program of `shares` over `hidden` inputs with functions of
+  // `rows` binds: programInputs() and the output of each.
+  [[nodiscard]] static uint32_t programSurfaces(Shares shares, uint32_t hidden,
+                                                const std::array<std::vector<uint32_t>, 2> &rows);
   // What tells this Mac's calibrations of a split of `layers` apart for one
   // macOS version, engine build and most units its plan holds: the layers'
   // shapes and formats, and the Int8Activations of `linear`, whose plans run

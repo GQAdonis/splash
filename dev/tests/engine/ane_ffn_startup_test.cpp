@@ -12,6 +12,7 @@
 #include "engine/Bootstrap.hpp"
 #include "metal/MetalBackend.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -141,7 +142,7 @@ std::string text(const std::vector<Preparation> &preparations) {
 // memory, what its timings and its prepared split return, the rest of the layer of its prefill on the GPU alone
 // (`mixer`, prefillMilliseconds), and what the start and its finish asked of it.
 struct Fake {
-  bool dense = true;
+  bool dense = true, simdgroupMma = false;
   std::string unsupported;
   std::optional<std::string> unavailable;
   uint64_t unitBytes = 256 * kMiB;
@@ -186,6 +187,7 @@ struct Fake {
   AneFfnModel model() {
     AneFfnModel result;
     result.dense = dense;
+    result.simdgroupMma = simdgroupMma;
     result.unsupported = unsupported;
     result.unavailable = [this] {
       ++asked;
@@ -927,6 +929,103 @@ void testTwoStepsFromFixedRows() {
           "a start did not set up two steps from 1024 rows beside one step from 897: " + text(fake.preparations));
 }
 
+void testApple9Refusal() {
+  Fake fake;
+  fake.time = pipelined;
+  fake.mixer = 10.0;
+  fake.prepare = [](AneFfn::Shares shares, bool timed) {
+    if (shares.twoSteps == 13) throw ane::Refused("ANE load failed");
+    return Fake{}.prepare(shares, timed);
+  };
+  const Ran ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable &&
+              fake.preparations == std::vector<Preparation>{{8, 13, 512, 1024, true}} && fake.remembered &&
+              fake.remembered->refusals == 1 && !fake.remembered->aneUnits && has(ran.log, "ANE load failed"),
+          "Apple9 retried a refused two-step split: " + text(fake.preparations) + ran.log);
+}
+
+// A refused Apple7/8 split tries a smaller two-step share or one step alone.
+// The split that prepares serves again after recall.
+void testApple7Calibration() {
+  for (const bool oneStepOnly : {false, true}) {
+    Fake fake;
+    fake.simdgroupMma = true;
+    // With a 110 ms mixer, 13 units predicts 122.2 ms against 129.0 ms
+    // GPU-only, while 12 predicts 122.7 ms and misses the 5% threshold.
+    fake.time = [=] {
+      Timings timings = pipelined();
+      if (oneStepOnly) timings.highHalf = 111.0;
+      return timings;
+    };
+    fake.mixer = oneStepOnly ? 110.0 : 10.0;
+    fake.prepare = [](AneFfn::Shares shares, bool timed) {
+      if (shares.twoSteps == 13) throw ane::Refused("ANE load failed");
+      AneFfnPrepared prepared;
+      if (timed) {
+        prepared.chunks.gpu = {{{128, 2.0}, {2048, 20.0}}};
+        for (uint32_t rows = shares.twoSteps ? 768 : 2048; rows >= 128; rows -= 128)
+          prepared.chunks.functions.push_back({std::max(128U, rows - 127), rows, 1.0});
+      }
+      return prepared;
+    };
+    const uint32_t two = oneStepOnly ? 0 : 12, twoRows = two ? 769 : 0;
+    Ran ran = run(fake);
+    require(ran.outcome().kind == Kind::Split &&
+                fake.preparations == std::vector<Preparation>{{8, 13, 128, 769, true}, {8, two, 128, twoRows, true}} &&
+                fake.remembered && fake.remembered->aneUnits == 8 && fake.remembered->twoStepUnits == two &&
+                fake.remembered->minimumRows == 128 && fake.remembered->gpu[0].rows == 128 && !fake.remembered->refusals,
+            "the Apple7/8 retry chose the wrong shares: " + text(fake.preparations) + ran.log);
+    fake.preparations.clear();
+    ran = run(fake);
+    require(ran.outcome().kind == Kind::Split && fake.timings == 1 &&
+                fake.preparations == std::vector<Preparation>{{8, two, 128, twoRows, false}},
+            "the Apple7/8 calibration recalled the wrong shares: " + text(fake.preparations) + ran.log);
+
+    if (two) {
+      fake.stored->minimumRows = 769;
+      const Started rejected = start(fake);
+      require(rejected.start.outcome.kind == Kind::Pending && !rejected.start.calibration,
+              "the Apple7/8 calibration took one step at the two-step crossover");
+    }
+  }
+}
+
+// Two steps the Neural Engine refuses give way to one step, whose chunks then gain too little: the start ends with no
+// gain and counts the refusal, so the next start calibrates again and a second such start leaves the GPU alone at
+// Calibration::kRefusals, as a split refused outright does (testARefusedSplitIsNotCalibratedInALoop).
+void testTwoStepsThatGaveWayCountTheirRefusal() {
+  Fake fake;
+  fake.simdgroupMma = true;
+  fake.time = pipelined;
+  fake.mixer = 10.0;
+  fake.prepare = [](AneFfn::Shares shares, bool timed) {
+    if (shares.twoSteps) throw ane::Refused("ANE load failed");
+    AneFfnPrepared prepared;
+    if (timed) {
+      prepared.chunks.gpu = {{{128, 2.0}, {2048, 20.0}}};
+      for (uint32_t rows = 2048; rows >= 128; rows -= 128)
+        prepared.chunks.functions.push_back({std::max(128U, rows - 127), rows, 100.0});
+    }
+    return prepared;
+  };
+  Ran ran = run(fake);
+  require(ran.outcome().kind == Kind::NoGain && !ran.split() && has(ran.log, "two steps gave way") &&
+              has(ran.log, "no chunk of the Neural Engine split beats it by enough") && fake.remembered &&
+              fake.remembered->refusals == 1 && !fake.remembered->aneUnits &&
+              has(ran.log, "; the next start calibrates again)"),
+          "two steps that gave way to no gain kept no refusal: " + ran.log);
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::NoGain && fake.timings == 2 && fake.remembered &&
+              fake.remembered->refusals == Calibration::kRefusals && !fake.remembered->aneUnits &&
+              has(ran.log, kLeft),
+          "the second start that gave way to no gain did not leave the GPU alone: " + ran.log);
+  const uint32_t timings = fake.timings;
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && !ran.finished && fake.timings == timings &&
+              has(ran.log, "refused its split twice in a row"),
+          "a start after two refusals in a row calibrated again: " + ran.log);
+}
+
 // Two steps run only where a command of them queues no more evaluations than the Neural Engine holds in flight
 // (AneFfn::fits): a model of 64 FFN layers takes them beside a mixer of 10 ms, one of 65 does not, and its split,
 // one share in the program of one share, timed to 2048 rows, records none. Without two steps one step may take
@@ -1501,7 +1600,7 @@ void testGivenShare() {
        {AneFfnSetting::Given{0.0}, AneFfnSetting::Given{1.0}, AneFfnSetting::Given{0.2, AneFfn::kMinimumRows - 1},
         AneFfnSetting::Given{0.2, AneFfn::kTwoStepRows}})
     rejects([&] { static_cast<void>(start(fake, {.given = given})); }, "ANE FFN",
-            "a given split of share " + std::to_string(given.share) + " from " + std::to_string(given.minimumRows) +
+            "a given split of share " + std::to_string(given.share) + " from " + std::to_string(given.minimumRows.value_or(0)) +
                 " rows ran");
   // A model of 65 layers runs one step alone, from any least rows a function of it holds.
   fake = {};
@@ -1519,13 +1618,54 @@ void testGivenShare() {
     rejects([&] { static_cast<void>(start(fake, {.given = AneFfnSetting::Given{0.2, rows}})); },
             "ANE FFN split has no function of " + std::to_string(rows) + " rows",
             "a given split of a model two steps do not fit ran from " + std::to_string(rows) + " rows");
+  fake = {};
+  fake.simdgroupMma = true;
+  for (const auto &[minimum, expected] : {std::pair{std::optional<uint32_t>{}, Preparation{0, 7, 0, 256, false}},
+                                         std::pair{std::optional{128u}, Preparation{7, 7, 128, 256, false}},
+                                         std::pair{std::optional{1024u}, Preparation{0, 7, 0, 1024, false}}}) {
+    fake.preparations.clear();
+    started = start(fake, AneFfnSetting::fromGiven(0.2, minimum));
+    require(started.start.outcome.kind == Kind::Split && fake.preparations == std::vector{expected},
+            "the given Apple7/8 split used other thresholds: " + text(fake.preparations));
+  }
+  const auto functions = AneFfn::programRows({7, 8}, true);
+  require(functions[0] == std::vector{128u, 256u, 384u, 512u, 640u, 768u} &&
+              functions[1] == std::vector{128u, 256u, 384u, 512u, 640u, 768u, 896u, 1024u},
+          "the Apple7/8 pipeline's functions did not fit the compiler limit");
+  // Muse Glimmer's 6,656 hidden values take a third input segment, so its functions bind more surfaces than
+  // Qwen3.8-27B's: every share's program stays within what the compiler takes in all (#195).
+  constexpr uint32_t kMuse = 6656, kMuseUnits = 39, kQwen = 5120, kTwo = AneFfn::twoStepRows(true);
+  for (uint32_t one = 0; one <= AneFfn::limitedUnits(kMuseUnits); ++one)
+    for (uint32_t two = one ? 0 : 1; two <= AneFfn::limitedUnits(kMuseUnits); ++two) {
+      const AneFfn::Shares shares{one, two};
+      const auto rows = AneFfn::programRows(shares, true, kMuse, two ? kTwo : 0);
+      const std::string name = std::to_string(one) + " and " + std::to_string(two) + " units";
+      require(AneFfn::programSurfaces(shares, kMuse, rows) <= AneFfn::kMostProgramSurfaces,
+              name + " bind more surfaces than a program holds");
+      require(rows[0].empty() == !one && rows[1].empty() == !two, name + " lost a kind of command");
+      require(!one || (rows[0].front() == 128 && rows[0].back() == (two ? 768u : 2048u)),
+              name + " lost one step's least or most rows");
+      require(!two || (rows[1].front() <= kTwo / 2 && rows[1].back() == 1024), name + " lost a half's rows");
+    }
+  // Two steps from 769 rows run no half of 128 or 256, which go first.
+  const auto muse = AneFfn::programRows({19, 23}, true, kMuse, kTwo);
+  require(muse[0] == functions[0] && muse[1] == std::vector{384u, 512u, 640u, 768u, 896u, 1024u},
+          "Muse Glimmer's pipeline lost functions its commands run");
+  // One step alone gives up long functions, whose chunks pad least on the next.
+  require(AneFfn::programRows({24, 0}, true, kMuse)[0] ==
+              std::vector{128u, 256u, 384u, 512u, 640u, 768u, 896u, 1024u, 1152u, 1280u, 1536u, 1792u, 2048u},
+          "one step alone gave up other functions than its longest chunks'");
+  // A program that fits keeps every function, and the M3 generation and later keep theirs whatever the shape.
+  require(AneFfn::programRows({23, 25}, true, kQwen, kTwo) == AneFfn::programRows({23, 25}, true) &&
+              AneFfn::programRows({28, 0}, false, kMuse) == AneFfn::programRows({28, 0}),
+          "a program that fits, or another chip's, lost functions");
   // A dev tool's options: none calibrates, a share of 0 runs the GPU alone, least rows need a share, and a share
-  // without them takes one step's least function.
+  // without them lets the device choose its default.
   const AneFfnSetting calibrated = AneFfnSetting::fromGiven(std::nullopt, std::nullopt),
                       off = AneFfnSetting::fromGiven(0.0, 832), given = AneFfnSetting::fromGiven(0.3, 832);
   require(calibrated.enabled && !calibrated.given && !off.enabled && given.enabled && given.given &&
               given.given->share == 0.3 && given.given->minimumRows == 832 &&
-              AneFfnSetting::fromGiven(0.3, std::nullopt).given->minimumRows == AneFfn::kMinimumRows,
+              !AneFfnSetting::fromGiven(0.3, std::nullopt).given->minimumRows,
           "a dev tool's options did not give their setting");
   rejects([] { static_cast<void>(AneFfnSetting::fromGiven(std::nullopt, 832)); }, "without a share",
           "least rows without a share were taken");
@@ -1632,6 +1772,40 @@ void testLimitedUnits() {
   require(AneFfn::limitedUnits(34) == 32 && AneFfn::kMostAneChannels == 32 * 512 && AneFfn::limitedUnits(33) == 32 &&
               AneFfn::limitedUnits(32) == 31 && AneFfn::limitedUnits(2) == 1 && AneFfn::limitedUnits(100) == 32,
           "the units within the limit");
+}
+
+void testApple7CalibrationTriesTheCapAfterGivingWay() {
+  for (const bool refuseCapped : {false, true}) {
+    Fake fake;
+    fake.simdgroupMma = true;
+    fake.unitBytes = 16 * kMiB;
+    // Both fits choose 33 units. The two-step fit cannot give way below the one-step share.
+    fake.time = [] { return Timings{{14.0 / 34, 30.0, 31.0}, {27.0 / 34, 20.0, 8.0}, 40.0, 4.0}; };
+    if (refuseCapped)
+      fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw ane::Refused("ANE load failed at the cap"); };
+    limitCompiler(fake);
+    const Ran ran = run(fake);
+    require(fake.preparations ==
+                std::vector<Preparation>{{33, 33, 128, 769, true}, {33, 0, 128, 0, true}, {32, 0, 128, 0, true}} &&
+                ran.log.find("one step tries alone") < ran.log.find(kLimited) && has(ran.log, kLimited) &&
+                ran.log.find(kLimited) == ran.log.rfind(kLimited),
+            "Apple7/8 did not try the channel cap once after giving way: " + text(fake.preparations) + ran.log);
+    require(refuseCapped ? ran.outcome().kind == Kind::Unavailable && fake.remembered &&
+                              !fake.remembered->aneUnits && fake.remembered->refusals == 1
+                        : ran.outcome().kind == Kind::Split && fake.remembered && fake.remembered->aneUnits == 32 &&
+                              !fake.remembered->twoStepUnits && !fake.remembered->refusals,
+            "Apple7/8 did not record the outcome of the capped split: " + ran.log);
+  }
+
+  Fake fixed;
+  fixed.simdgroupMma = true;
+  fixed.unitBytes = 16 * kMiB;
+  limitCompiler(fixed);
+  const Started started = start(fixed, {.given = AneFfnSetting::Given{0.99}});
+  require(started.start.outcome.kind == Kind::Unavailable &&
+              fixed.preparations == std::vector<Preparation>{{0, 33, 0, 256, false}, {33, 0, 256, 0, false}} &&
+              !fixed.remembered && !has(started.log, kLimited),
+          "Apple7/8 reduced the given share: " + text(fixed.preparations) + started.log);
 }
 
 // The M6's timings choose 33 units for two steps, which its Neural Engine compiles and serves; a Neural Engine that
@@ -1806,6 +1980,9 @@ int main() {
     testNoGain();
     testTheMixerComesFromThePrefill();
     testTwoStepsFromFixedRows();
+    testApple9Refusal();
+    testApple7Calibration();
+    testTwoStepsThatGaveWayCountTheirRefusal();
     testTwoStepsOnlyWhereTheyFit();
     testTwoStepsStandAlone();
     testRefitMovesTheChoice();
@@ -1820,6 +1997,7 @@ int main() {
     testRecalibrate();
     testGivenShare();
     testLimitedUnits();
+    testApple7CalibrationTriesTheCapAfterGivingWay();
     testASplitPastTheLimitTakesTheUnitsWithin();
     testARefitPastTheLimitTakesTheUnitsWithin();
     testAGivenSharePastTheLimitTakesTheUnitsWithin();

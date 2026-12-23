@@ -15,6 +15,8 @@
 #define SPLASH_DENSE_ATTENTION_ROWS 32u
 #define SPLASH_DENSE_ATTENTION_THREADS 128u
 #define SPLASH_DENSE_ATTENTION_KEYS 128u
+#define SPLASH_DENSE_ATTENTION_MMA_ROWS 64u
+#define SPLASH_DENSE_ATTENTION_MMA_THREADS 256u
 
 // Queries and keys hold each head's dimensions padded with zeros to a
 // multiple of 16, the K extent a matmul takes; the zeros add nothing to the

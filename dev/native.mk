@@ -131,6 +131,8 @@ TEST_GGUF_PREPARATION := $(ENGINE_TEST_BUILD)/gguf-preparation
 TEST_GGUF_DEQUANT_AIR := $(ENGINE_TEST_BUILD)/gguf-dequant.air
 TEST_GGUF_DEQUANT_LIB := $(ENGINE_TEST_BUILD)/gguf-dequant.metallib
 TEST_GGUF_MOE_AIR := $(ENGINE_TEST_BUILD)/gguf-moe.air
+TEST_STAGED_MMA_AIR := $(ENGINE_TEST_BUILD)/moe-gguf-mma-staged.air
+TEST_STAGED_EXPERTS_LIB := $(ENGINE_TEST_BUILD)/staged-experts.metallib
 # Every hash the weight tests compare against, and how to update them.
 WEIGHT_GOLDENS := dev/tests/fixtures/weight-goldens/goldens.json
 MLX_QUANTIZATION_FIXTURE := dev/tests/fixtures/mlx-quantization/fixture.json
@@ -143,6 +145,7 @@ TEST_DRAFT_CONTEXT_PLAN_TEST := $(ENGINE_TEST_BUILD)/draft-context-plan
 TEST_RAGGED_SCHEDULER_TEST := $(ENGINE_TEST_BUILD)/ragged-scheduler
 TEST_MODEL_BOUNDARY_TEST := $(ENGINE_TEST_BUILD)/model-boundary
 TEST_WEIGHT_RESIDENCY := $(ENGINE_TEST_BUILD)/weight-residency
+TEST_RESIDENCY_HEARTBEAT := $(ENGINE_TEST_BUILD)/residency-heartbeat
 TEST_FAKE_MEMORY := $(ENGINE_TEST_BUILD)/fake-memory
 TEST_TIMING_PROFILE := $(ENGINE_TEST_BUILD)/timing-profile
 TEST_ENGINE_TEST := $(ENGINE_TEST_BUILD)/engine
@@ -186,6 +189,7 @@ TEST_NORMALIZATION := $(ENGINE_TEST_BUILD)/normalization
 TEST_LINEAR_PLAN := $(ENGINE_TEST_BUILD)/linear-plan
 TEST_DFLASH_BATCH_CONTROL_TEST := $(ENGINE_TEST_BUILD)/dflash-batch-control
 TEST_DRAFT_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/draft-attention
+TEST_NORM_TABLE_TEST := $(ENGINE_TEST_BUILD)/norm-table
 TEST_GDN_DECODE_TEST := $(ENGINE_TEST_BUILD)/gdn-decode
 TEST_DRAFT_SELECTOR_TEST := $(ENGINE_TEST_BUILD)/draft-selector
 TEST_DRAFT_HEAD_TEST := $(ENGINE_TEST_BUILD)/draft-head
@@ -297,6 +301,7 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_RAGGED_SCHEDULER_TEST) \
 	$(TEST_MODEL_BOUNDARY_TEST) \
 	$(TEST_WEIGHT_RESIDENCY) \
+	$(TEST_RESIDENCY_HEARTBEAT) \
 	$(TEST_FAKE_MEMORY) \
 	$(TEST_TIMING_PROFILE) \
 	$(TEST_ENGINE_TEST) \
@@ -357,6 +362,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_STATE_CODEC_TEST) \
 	$(TEST_DFLASH_BATCH_CONTROL_TEST) \
 	$(TEST_DRAFT_ATTENTION_TEST) \
+	$(TEST_NORM_TABLE_TEST) \
 	$(TEST_GDN_DECODE_TEST) \
 	$(TEST_DRAFT_SELECTOR_TEST) \
 	$(TEST_DRAFT_HEAD_TEST) \
@@ -372,7 +378,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_HANDOFF_TEST) \
 	$(TEST_PRESSURE_SERVING) \
 	$(LIB) $(HOST_STEP_LIB) $(TEST_METAL_BACKEND_LIB) $(TEST_PRODUCTION_LIB) $(TEST_HOST_STEP_LIB) \
-	$(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_LIB)
+	$(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_LIB) $(TEST_STAGED_EXPERTS_LIB)
 
 # Test AIRs compiled over the kernel headers, and the libraries linked from
 # those alone, record the headers' names (TEST_KERNEL_CONFIG), as
@@ -381,7 +387,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 TEST_KERNEL_CONFIG_TARGETS := $(TEST_Q8_KERNEL_AIRS) $(TEST_RESIDENCY_AIR) \
 	$(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_DEQUANT_LIB) $(TEST_GGUF_MOE_AIR) \
 	$(TEST_ATTENTION_STORE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) \
-	$(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR)
+	$(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR) $(TEST_STAGED_MMA_AIR)
 # Every other output that records the test configuration, including
 # standalone benchmarks, real-model tests and intermediate test AIRs/metallibs.
 TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB) $(TEST_KERNEL_CONFIG_TARGETS), \
@@ -441,6 +447,7 @@ $(TEST_VERIFY_BUDGET): dev/tests/engine/verify_budget_test.cpp runtime/model/Ver
 $(TEST_LOOKUP_PROPOSALS): dev/tests/engine/lookup_proposals_test.cpp runtime/model/LookupProposals.cpp
 $(TEST_THINKING): dev/tests/engine/thinking_test.cpp
 $(TEST_EXPERT_CHUNK_LAYOUT): dev/tests/engine/expert_chunk_layout_test.cpp
+$(TEST_RESIDENCY_HEARTBEAT): dev/tests/engine/residency_heartbeat_test.cpp
 $(TEST_EXPERT_ROUTING): dev/tests/engine/expert_routing_test.cpp dev/benchmarks/ExpertRouting.hpp
 $(TEST_GGUF_FILE): dev/tests/engine/gguf_file_test.cpp runtime/model/GgufFile.cpp \
 		runtime/model/WeightSource.cpp
@@ -465,7 +472,7 @@ $(TEST_LEGACY_WEIGHT_CACHE): dev/tests/engine/legacy_weight_cache_test.cpp
 
 $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE_TEST) \
 		$(TEST_DRAFT_CONTEXT_PLAN_TEST) $(TEST_RAGGED_SCHEDULER_TEST) $(TEST_MODEL_BOUNDARY_TEST) \
-		$(TEST_WEIGHT_RESIDENCY) \
+		$(TEST_WEIGHT_RESIDENCY) $(TEST_RESIDENCY_HEARTBEAT) \
 		$(TEST_ELASTIC_KV_TEST) $(TEST_NATIVE_LOOP_TEST) $(TEST_ENGINE_SIM) $(TEST_METRICS_TEST) \
 		$(TEST_MEMORY_AUDIT_TEST) $(TEST_MEMORY_GOVERNOR_TEST) $(TEST_MEMORY_LEDGER) $(TEST_STATUS_TEST) \
 		$(TEST_JSON_WRITER) \
@@ -601,6 +608,8 @@ $(TEST_DFLASH_BATCH_CONTROL_TEST): dev/tests/engine/dflash_batch_control_metal_t
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_DRAFT_ATTENTION_TEST): dev/tests/engine/draft_attention_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_NORM_TABLE_TEST): dev/tests/engine/norm_table_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_GDN_DECODE_TEST): dev/tests/engine/gdn_decode_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_DRAFT_SELECTOR_TEST): dev/tests/engine/draft_selector_metal_test.mm \
@@ -680,7 +689,7 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 		$(TEST_MUSE_GLIMMER_TARGET) \
 		$(TEST_CONVOLUTION_MIX_KERNELS) \
 		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
-		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) \
+		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) $(TEST_NORM_TABLE_TEST) \
 		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) $(TEST_DRAFT_HEAD_TEST) \
 		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_DENSE_ATTENTION_TEST) $(TEST_INKLING_VISION_METAL_TEST) \
 		$(TEST_MUSE_GLIMMER_VISION_METAL_TEST) $(TEST_MUSE_GLIMMER_IMAGE_ROWS) \
@@ -761,7 +770,15 @@ $(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MES
 		| $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $(filter %.metal,$^) -o $@
 
+# The Apple7/8 expert kernels with the function constant that stages every
+# tile, for the oracle's sibling check; the shipped ones do not declare it.
+$(TEST_STAGED_MMA_AIR): runtime/metal/kernels/shared/moe_gguf_mma.metal $(KERNEL_HEADERS) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -DSPLASH_MMA_STAGED_TILES -c $< -o $@
+
 # Test libraries, each linked from the AIRs it lists.
+# The production kernels, the Apple7/8 expert ones replaced by those above. It
+# relinks whenever the production library does.
+$(TEST_STAGED_EXPERTS_LIB): $(filter-out %/moe_gguf_mma.air,$(PRODUCTION_AIRS)) $(TEST_STAGED_MMA_AIR) $(LIB)
 $(TEST_GGUF_DEQUANT_LIB): $(TEST_GGUF_DEQUANT_AIR) $(TEST_RESIDENCY_AIR)
 $(TEST_Q8_LIB): $(TEST_Q8_AIR) $(TEST_RESIDENCY_AIR)
 $(TEST_Q8_ATTENTION_LIB): $(TEST_Q8_KERNEL_AIRS) $(TEST_ATTENTION_STORE_AIR)
@@ -779,7 +796,7 @@ $(TEST_PRODUCTION_LIB): $(PRODUCTION_AIRS) $(TEST_METAL_BACKEND_AIR) $(TEST_GGUF
 		$(LIB)
 
 $(TEST_GGUF_DEQUANT_LIB) $(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_METAL_BACKEND_LIB) \
-		$(TEST_PRODUCTION_LIB) $(TEST_HOST_STEP_LIB):
+		$(TEST_PRODUCTION_LIB) $(TEST_HOST_STEP_LIB) $(TEST_STAGED_EXPERTS_LIB):
 	$(RUN_CONFIGURED) $(METALLIB) $(filter %.air,$^) -o $@
 
 .PHONY: verify-build-identity
@@ -862,6 +879,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_RAGGED_SCHEDULER_TEST)
 	$(ENGINE_CPU_STEP) $(TEST_MODEL_BOUNDARY_TEST)
 	$(ENGINE_CPU_STEP) $(TEST_WEIGHT_RESIDENCY)
+	$(ENGINE_CPU_STEP) $(TEST_RESIDENCY_HEARTBEAT)
 	$(ENGINE_CPU_STEP) $(TEST_FAKE_MEMORY)
 	$(ENGINE_CPU_STEP) $(TEST_TIMING_PROFILE)
 	$(ENGINE_CPU_STEP) $(TEST_ENGINE_TEST)
@@ -912,6 +930,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(TEST_QWEN4_KERNELS) $(LIB) bitwise
 	$(METAL_TEST_ENV) $(TEST_INKLING2_TARGET) $(LIB) dev/tests/fixtures/inkling2-target
 	$(TEST_INKLING2_TARGET) $(LIB) dev/tests/fixtures/inkling2-target bitwise
+	$(TEST_INKLING2_TARGET) $(LIB) --lora
 	$(METAL_TEST_ENV) $(TEST_MUSE_GLIMMER_TARGET) $(LIB) dev/tests/fixtures/muse-glimmer-target
 	$(TEST_MUSE_GLIMMER_TARGET) $(LIB) dev/tests/fixtures/muse-glimmer-target bitwise
 	$(METAL_TEST_ENV) $(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_PRODUCTION_LIB)
@@ -937,6 +956,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_STATE_CODEC_TEST) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_DFLASH_BATCH_CONTROL_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_ATTENTION_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_NORM_TABLE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GDN_DECODE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_SELECTOR_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_HEAD_TEST) $(LIB)
@@ -969,7 +989,8 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # size of each. The last checks a branched lane's path against the
 # same step with its tree's other rows replaced, and on a target whose expert
 # tiles follow their routes the states captured inside commands, on a backend
-# that runs every expert tile on the staged tile (--siblings-only). Each stops
+# that runs every expert tile on the staged tile (--siblings-only), which the
+# Apple7/8 experts have in TEST_STAGED_EXPERTS_LIB alone. Each stops
 # before its prompts, naming what fits, where the memory
 # plan's limit leaves less than it holds beside the weights: up to 4.3 GB
 # for Qwen3.8-Flash-Next's default checks, and 5.9 GB for its 32K check (on
@@ -1002,13 +1023,13 @@ test-vision-real: preflight $(TARGET) $(TEST_VISION_ENCODER_TEST) $(LIB)
 			done; \
 		else echo "vision parity: skipped, the installation serves text only"; fi
 
-test-real: test-vision-real $(TEST_MODEL_RUNTIME_ORACLE)
+test-real: test-vision-real $(TEST_MODEL_RUNTIME_ORACLE) $(TEST_STAGED_EXPERTS_LIB) $(TEST_HOST_STEP_LIB)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --state-format bf16 \
 		--spill-buffers 2 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --spill-tokens 32768 --spill-window 64 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes $(ORACLE_LANES) $(ORACLE_ARGS)
-	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes $(ORACLE_LANES) --siblings-only \
+	$(TEST_MODEL_RUNTIME_ORACLE) $(TEST_STAGED_EXPERTS_LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes $(ORACLE_LANES) --siblings-only \
 		$(ORACLE_ARGS)
 
 .PHONY: benchmark-backend \

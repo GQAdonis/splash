@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Security
 import SystemConfiguration
 
@@ -92,13 +93,14 @@ struct ServeSettings: Equatable {
 
     /// What `splash serve` takes to serve `model`, a Hugging Face ID or the path of model files on
     /// this Mac, with these options.
-    func serveArguments(model: String, localName: String? = Self.localName) -> [String] {
+    func serveArguments(model: String, localName: String? = Self.localName,
+                        options: [LaunchOption] = LaunchOption.all) -> [String] {
         let source = model.hasPrefix("/")
             ? ["--model", Self.localID(model), "--model-dir", model] + localFiles
             : ["--model", model] + componentArguments
         var arguments = ["serve"] + source + ["--port", String(port), "--offline"]
         if let chatTemplate { arguments += ["--chat-template-file", chatTemplate] }
-        for option in LaunchOption.all where option.flag != "--port" && option.applies(self) {
+        for option in options where option.flag != "--port" && option.applies(self) {
             arguments += option.arguments(values[option.flag])
         }
         // The name the API address gives other devices (`address`), which the server then accepts.
@@ -482,7 +484,18 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 }
 
 extension LaunchOption {
-    static let all: [LaunchOption] = main + memory + cache + inference + network + api + requests
+    static let all: [LaunchOption] = {
+        let gpu = MTLCreateSystemDefaultDevice()
+        return options(apple7Or8: gpu?.supportsFamily(.apple7) == true && gpu?.supportsFamily(.apple9) == false)
+    }()
+
+    static func options(apple7Or8: Bool) -> [LaunchOption] {
+        let portOptions: Set<String> = ["--ane-ffn-share", "--ane-ffn-minimum-rows", "--prefill-mode",
+                                        "--prefill-bound-ms", "--prefill-bound-scope", "--contended-prefill-rows"]
+        return launchOptions.filter { apple7Or8 || !portOptions.contains($0.flag) }
+    }
+
+    private static let launchOptions = main + memory + cache + inference + network + api + requests
 
     private static let main: [LaunchOption] = [
         LaunchOption(
@@ -633,7 +646,21 @@ extension LaunchOption {
             flag: "--recalibrate-ane", title: "Recalibrate Neural Engine",
             help: "Measures again at each start how much of a long prompt the Neural Engine reads, which makes the start longer. Turn it on if long prompts read slower than they should, start the model once, then turn it off.",
             section: .inference, kind: .toggle(on: true),
-            requires: [Requirement("Turn on “Neural Engine for long prompts”.") { $0["--disable-ane"] != "true" }]),
+            requires: [neuralEngine]),
+        LaunchOption(
+            flag: "--ane-ffn-share", title: "Neural Engine share",
+            help: "The Neural Engine’s share of a dense model’s prefill FFN, instead of the one calibration finds; 0 prefills on the GPU alone.",
+            section: .inference,
+            kind: .choice(standard: "Calibrated", choices: [],
+                          custom: Value(prompt: "0.6", message: "A number from 0 up to, not including, 1.",
+                                        parse: { Double($0).flatMap { (0..<1).contains($0) ? String($0) : nil } })),
+            requires: [neuralEngine]),
+        LaunchOption(
+            flag: "--ane-ffn-minimum-rows", title: "Neural Engine least rows",
+            help: "The least rows of a prefill chunk that splits at the Neural Engine share.",
+            section: .inference,
+            kind: .choice(standard: "256", choices: [], custom: Value(prompt: "512", message: "Rows, a whole number.", parse: whole())),
+            requires: [neuralEngine, Requirement("Choose a Neural Engine share first.") { $0["--ane-ffn-share"] != nil }]),
         LaunchOption(
             flag: "--activations", title: "Activation precision",
             help: "Auto uses 8-bit activations for some operations on M5 and newer Macs to improve speed. Choose 16-bit to avoid this loss of precision.",
@@ -763,6 +790,31 @@ extension LaunchOption {
             kind: .choice(standard: "0.5", choices: [], custom: Value(prompt: "1", message: "A number, 0 or more.",
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
+            flag: "--prefill-mode", title: "Prefill commands",
+            help: "Bounded keeps each prefill GPU command within a few seconds, so macOS does not abort long prompts; Full sends whole 2048-token chunks.",
+            section: .requests, kind: .choice(standard: "Bounded", choices: [("full", "Full")], custom: nil)),
+        LaunchOption(
+            flag: "--prefill-bound-ms", title: "Prefill bound",
+            help: "The longest bounded prefill GPU command, halved after each macOS display-stall abort.",
+            section: .requests,
+            kind: .choice(standard: "2000 ms", choices: [],
+                          custom: Value(prompt: "1000", message: "Milliseconds, 1 to 600000.",
+                                        parse: whole(upTo: 600_000))),
+            requires: [boundedPrefill]),
+        LaunchOption(
+            flag: "--prefill-bound-scope", title: "Prefill bound holds",
+            help: "What the prefill bound holds: each GPU command buffer, or each whole command, which some Macs need at long context.",
+            section: .requests,
+            kind: .choice(standard: "Each Buffer", choices: [("command", "Each Command")], custom: nil),
+            requires: [boundedPrefill]),
+        LaunchOption(
+            flag: "--contended-prefill-rows", title: "Prefill rows while answering",
+            help: "The smallest prefill command, in rows, while other requests are answered.",
+            section: .requests,
+            kind: .choice(standard: "256",
+                          choices: [("64", "64"), ("128", "128"), ("256", "256"), ("512", "512"), ("1024", "1024"), ("2048", "2048")],
+                          custom: nil)),
+        LaunchOption(
             flag: "--decode-gap", title: "Prompt step time",
             help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer on a slow model or deep in a long conversation, where the smallest prompt step takes more: 512 tokens, or the Neural Engine’s smallest step where that is larger. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
             section: .requests,
@@ -773,6 +825,12 @@ extension LaunchOption {
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
             section: .requests, kind: .toggle(on: false)),
     ]
+
+    /// What the Neural Engine split's options need: the split itself.
+    private static let neuralEngine = Requirement("Turn on “Neural Engine for long prompts”.") { $0["--disable-ane"] != "true" }
+
+    /// What the prefill bound's options need: bounded prefill commands.
+    private static let boundedPrefill = Requirement("Set “Prefill commands” to Bounded.") { $0["--prefill-mode"] != "full" }
 
     private static let fileCacheMemory = "macOS uses reclaimable memory outside “Memory limit” for this cache, which can leave less for other apps."
 

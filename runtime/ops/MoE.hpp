@@ -440,6 +440,12 @@ enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32 };
 inline constexpr uint8_t kMoeDownColumnTiles = 4;
 static_assert(256 / GGUF_TILE_COLUMNS % kMoeDownColumnTiles == 0, "whole threadgroups span the hidden size");
 
+// The expert tile of GGUF plans (gate and up in one pass, then down): the
+// half-staged tiles of kernels/shared/moe_gguf.metal, or Mma, their grids and
+// rows on Apple7/8's simdgroup MMA kernels (kernels/shared/moe_gguf_mma.metal),
+// whose MPP matmul2d runs far below the MMA rate (selectMoe).
+enum class MoeGgufTile : uint8_t { Staged, Mma };
+
 // The device's policy for a MoE plan, which the execution plans derive.
 struct MoeConfig final {
   // A plan's by its routes per expert (selectMoe).
@@ -448,6 +454,7 @@ struct MoeConfig final {
   // from the device, the plan's rows and the router's format
   // (selectFloatPlan).
   FloatPlan router{};
+  MoeGgufTile ggufTile = MoeGgufTile::Staged;
   // A resident block's prefill passes on int8 activations where its expert
   // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
@@ -493,7 +500,8 @@ public:
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
   [[nodiscard]] bool narrow() const noexcept {
-    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !config_.int8Passes && !shape_.trellisExperts;
+    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !config_.int8Passes && !shape_.trellisExperts &&
+           config_.ggufTile != MoeGgufTile::Mma;
   }
   // Whether the gate/up pass reads the step's rows in place, through the
   // grouped routes, and the step runs no gather: a narrow step's, and one on
@@ -615,7 +623,7 @@ struct MoE final {
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,
                             const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                             const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,
-                            const metal::IndirectGrid &grid);
+                            const metal::IndirectGrid &grid, GpuClass gpu);
   // The threadgroups that repack one job's largest projection.
   [[nodiscard]] static uint32_t expertLoadGroups(const MoeExpertLoadParams &params) noexcept;
 };

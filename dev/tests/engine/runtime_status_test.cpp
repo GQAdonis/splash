@@ -119,6 +119,7 @@ StatusInputs representativeStatus() {
   engine.diskStatePublications = 4;
   engine.stateCaptures = 6;
   engine.captureCuts = 1;
+  engine.scheduler.reportPrefillBound = true;
   engine.scheduler.prefillBatches = 4;
   engine.scheduler.prefillRows = 4096;
   engine.scheduler.decodeBatches = 4;
@@ -414,6 +415,12 @@ void testCleanRuntimeStatus(const char *goldenPath) {
   const std::string expected{std::istreambuf_iterator<char>(golden), {}};
   require(golden && json + '\n' == expected,
           std::string(goldenPath) + " is not the status document, which is now:\n" + json);
+  // The isolated prefill bound (this fork's M1 prefill bound): 2000 ms in
+  // the golden document, null when unbounded.
+  StatusInputs unbounded = status;
+  unbounded.sample.engine.scheduler.prefillBoundMilliseconds = kUnboundedPrefillCommand;
+  require(unbounded.json().find("\"prefill_bound_ms\":null,") != std::string::npos,
+          "status did not report an unbounded prefill command as null");
   StatusInputs bf16 = status;
   bf16.identity.kvLayout = kv::Layout{16, 4, 256, kv::Format::BFloat16};
   const std::string bf16Status = bf16.json();

@@ -28,6 +28,8 @@ UNUSABLE = {
         "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
         "--recalibrate-ane",
         "--loop-adapter",
     },
@@ -36,11 +38,24 @@ UNUSABLE = {
         "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
         "--recalibrate-ane",
         "--loop-adapter",
     },
-    "Qwen3.8-Flash-Next": {"--disable-ane", "--recalibrate-ane", "--loop-adapter"},
-    "Qwen4-35B-A3B": {"--disable-ane", "--recalibrate-ane"},
+    "Qwen3.8-Flash-Next": {
+        "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
+        "--recalibrate-ane",
+        "--loop-adapter",
+    },
+    "Qwen4-35B-A3B": {
+        "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
+        "--recalibrate-ane",
+    },
     "Flint": {
         "--language-only",
         "--state-format",
@@ -49,6 +64,8 @@ UNUSABLE = {
         "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
         "--recalibrate-ane",
         "--max-image-pixels",
         "--reasoning-effort",
@@ -66,6 +83,8 @@ UNUSABLE = {
         "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
         "--recalibrate-ane",
         "--strict-thinking",
         "--loop-adapter",
@@ -98,6 +117,13 @@ CONTEXT = {
 }
 
 
+def expected_unusable():
+    unavailable = {
+        option.flag for option in serve_options.SERVE_OPTIONS if not option.available()
+    }
+    return {family: flags - unavailable for family, flags in UNUSABLE.items()}
+
+
 class OptionReportTests(unittest.TestCase):
     def test_each_family_is_offered_the_options_its_models_can_use(self):
         # The engine's own facts (its families command), as the app reads
@@ -106,7 +132,7 @@ class OptionReportTests(unittest.TestCase):
         report = families.option_report(engine_facts)
         self.assertEqual(
             {name: set(family["unusable"]) for name, family in report.items()},
-            UNUSABLE,
+            expected_unusable(),
         )
         self.assertEqual(
             {
@@ -168,7 +194,7 @@ class OptionReportTests(unittest.TestCase):
         needs = {
             option.flag: option.needs
             for option in serve_options.SERVE_OPTIONS
-            if option.needs is not None
+            if option.available() and option.needs is not None
         } | families.LAUNCHER_NEEDS
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
@@ -189,7 +215,7 @@ class OptionReportTests(unittest.TestCase):
         report = json.loads(output.splitlines()[-1])
         self.assertEqual(
             {name: set(family["unusable"]) for name, family in report.items()},
-            UNUSABLE,
+            expected_unusable(),
         )
 
 

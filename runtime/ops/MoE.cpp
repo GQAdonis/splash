@@ -1,5 +1,6 @@
 #include "ops/MoE.hpp"
 
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
@@ -171,14 +172,17 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
 // (moe_expert_gguf_m<rows>_chained, moe_expert_gguf_matrix_chained), which
 // writes the same intermediate and outputs.
 void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range) {
+                const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range, bool direct = false) {
   const MoeScratch &scratch = buffers.scratch;
   const MoeShape shape = plan.shape();
   const uint32_t tiles = plan.maximumTiles();
-  // The passes' kernels, of the plan's tile rows, or the matrix tile's.
+  // The passes' kernels, of the plan's tile rows, or the matrix tile's; Apple7/8's MMA passes (moe_gguf_mma.metal)
+  // of the plan's tile rows.
+  const bool mma = plan.configuration().ggufTile == MoeGgufTile::Mma;
   const std::string kernel = plan.configuration().matrixTile
                                  ? "moe_expert_gguf_matrix"
-                                 : "moe_expert_gguf_m" + std::to_string(plan.tileRows());
+                                 : std::string(mma ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") +
+                                       std::to_string(plan.tileRows());
   // The passes' instances for the shape's shared slices.
   const std::string slices(compiledRouting(shape).slicesSuffix);
   const size_t gateUpOffset = range == MOE_TILES_LOADED     ? offsetof(MoeTileCount, loaded_gate_up_grid)
@@ -232,12 +236,18 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
     graph.addresses(weights.chunks.planes());
     return;
   }
-  graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
-            {plan.readsInPlace() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
-             gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
-             up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
-             scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes},
-            gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS, 1, 1});
+  // An Apple7/8 direct pass (routed8) reads the step's rows in place through the grouped routes, which it binds in
+  // the shared gate's first plane slot.
+  metal::BufferList gateUpBuffers{
+      (direct || plan.readsInPlace()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors,
+      scratch.tileCount, direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(),
+      gate.shared.meta, up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots,
+      weights.expertScales};
+  // Only staged kernels bind grouped routes in a separate slot.
+  if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
+  graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : ""),
+            std::move(gateUpBuffers), gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid,
+            {GGUF_STAGED_THREADS, 1, 1});
   graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
                     {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]}});
   graph.addresses(weights.chunks.planes());
@@ -261,6 +271,14 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   // The int8 passes run an expert tile's rows in one int8 tile (moe_expert_int8).
   if (config.int8Passes && tileRows() > GGUF_PREFILL_INT8_ROWS)
     throw std::invalid_argument("invalid MoE int8 passes: expert tiles past the int8 tile's rows");
+  // Apple7/8's MMA passes are compiled for 8- and 32-row tiles (moe_gguf_mma.metal), over bf16 rows on the staged
+  // grids, each pass apart.
+  if (config.ggufTile == MoeGgufTile::Mma &&
+      ((config.expertTile != MoeExpertTile::M8 && config.expertTile != MoeExpertTile::M32) || config.matrixTile ||
+       config.int8Passes))
+    throw std::invalid_argument("invalid MoE expert tiles: no 16-row, matrix or int8 MMA passes");
+  if (config.ggufTile == MoeGgufTile::Mma && config.chainedPasses)
+    throw std::invalid_argument("invalid MoE chained passes: no MMA kernel chains them");
   // The 16-row passes are compiled for a routing of one shared slice
   // (moe_gguf.metal), as every target of oQh experts has, which alone run them
   // (selectMoe).
@@ -300,9 +318,20 @@ namespace {
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, const MoeBuffers &buffers) {
   const MoeShape shape = plan.shape();
   const bool trellis = weights.gate.routed.isTrellis();
+  // Apple7/8's gate/up pass of split formats runs twice the column tiles (moe_mma_split_format), by the formats its
+  // kernel is specialized for (addExperts).
+  const bool mma = plan.configuration().ggufTile == MoeGgufTile::Mma;
+  const uint32_t gf = shape.sharedSlices ? weights.gate.shared.formatId : weights.gate.routed.formatId;
+  const uint32_t uf = shape.sharedSlices ? weights.up.shared.formatId : weights.up.routed.formatId;
+  const std::array formats{weights.gate.routed.formatId, gf, weights.up.routed.formatId, uf};
+  const bool split = !trellis && mma && std::ranges::all_of(formats, [&](uint32_t f) {
+    return moe_mma_split_format(f, plan.tileRows());
+  });
+  // A streamed block's passes run around its load, apart (MoE::addRouted).
   MoeGroupParams group{plan.rows(), shape.expertsPerToken, plan.tileRows(), shape.experts,
                        shape.expertIntermediateSize /
-                           (plan.configuration().int8Passes ? GGUF_PREFILL_INT8_GROUP : GGUF_STAGED_COLUMNS),
+                           (plan.configuration().int8Passes ? GGUF_PREFILL_INT8_GROUP : GGUF_STAGED_COLUMNS) *
+                           (split ? MOE_MMA_SPLIT : 1),
                        shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
                        weights.stream != nullptr && !trellis, buffers.lanes,
                        plan.configuration().chainedPasses && !weights.stream && !trellis};
@@ -532,8 +561,12 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
   } else if (plan.configuration().int8Passes) {
     addInt8Experts(graph, buffers, weights, plan, group);
   } else {
-    addGather(graph, buffers, plan);
-    addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
+    const MoeShape shape = plan.shape();
+    const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
+                        shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
+                        weights.gate.routed.formatId == GGUF_FMT_NVFP4 && weights.up.routed.formatId == GGUF_FMT_NVFP4;
+    if (!direct) addGather(graph, buffers, plan);
+    addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL, direct);
   }
 }
 
@@ -610,7 +643,7 @@ uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {
 void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,
                         const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                         const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,
-                        const metal::IndirectGrid &grid) {
+                        const metal::IndirectGrid &grid, GpuClass gpu) {
   if (chunks.empty()) throw std::invalid_argument("MoE expert chunks have no slots");
   if (params.source_planes != 1 && params.source_planes != 3)
     throw std::invalid_argument("a MoE expert load's jobs name 1 or 3 staged planes a projection");
@@ -629,7 +662,7 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
   MoeExpertLoadParams load = params;
   load.floor_slots = chunks.floorSlots();
   load.chunk_slots = chunks.chunkSlots();
-  graph.add(trellis ? "moe_trellis_load" : "moe_expert_load", {staging, slots, sources}, load,
+  graph.add(trellis ? "moe_trellis_load" : metal::expertLoadPipeline(gpu), {staging, slots, sources}, load,
             {expertLoadGroups(params), jobs, 3}, grid,
             {MOE_EXPERT_LOAD_THREADS, 1, 1});
   graph.addresses(chunks.planes(), true);

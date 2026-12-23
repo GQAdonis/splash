@@ -1,12 +1,14 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 #include "ops/LaneTable.hpp"
 
 #include <cstdint>
 #include <span>
+#include <string>
 
 namespace splash::ops {
 
@@ -38,25 +40,33 @@ struct DraftAttentionWorkspace final {
   uint64_t queryValuesBytes = 0;
 };
 
-// Constructed only by DraftAttention::plan so the shape, physical rows, split
-// count and workspace cannot disagree. The grouped-queries tensor also
-// carries the split partials of the attention core behind the query rows, so
-// the core needs no device scratch beyond these tensors.
+enum class DraftAttentionTile : uint8_t {
+  K128 = SPLASH_DRAFT_ATTENTION_TILE,
+  K64 = SPLASH_DRAFT_ATTENTION_TILE_K64,
+};
+
+// Constructed only by DraftAttention::plan so the shape, physical rows,
+// split tile, split count and workspace cannot disagree. The grouped-queries
+// tensor also carries the split partials behind the query rows, so the core
+// needs no device scratch beyond these tensors.
 class DraftAttentionPlan final {
 public:
   [[nodiscard]] DraftAttentionShape shape() const noexcept { return shape_; }
   [[nodiscard]] uint32_t lanes() const noexcept { return lanes_; }
   // The attention core's history splits of each (lane, query group).
   [[nodiscard]] uint32_t splits() const noexcept { return splits_; }
+  [[nodiscard]] DraftAttentionTile tile() const noexcept { return tile_; }
+  [[nodiscard]] std::string splitPipeline() const;
   [[nodiscard]] DraftAttentionWorkspace workspace() const noexcept;
 
 private:
-  DraftAttentionPlan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits)
-      : shape_(shape), lanes_(lanes), splits_(splits) {}
+  DraftAttentionPlan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits, DraftAttentionTile tile)
+      : shape_(shape), lanes_(lanes), splits_(splits), tile_(tile) {}
 
   DraftAttentionShape shape_;
   uint32_t lanes_;
   uint32_t splits_;
+  DraftAttentionTile tile_;
 
   friend class DraftAttention;
 };
@@ -96,9 +106,15 @@ struct DraftDecodeAttentionBuffers final {
 
 class DraftAttention final {
 public:
+  [[nodiscard]] static constexpr uint32_t maximumSplits(DraftAttentionTile tile) noexcept {
+    return tile == DraftAttentionTile::K64 ? SPLASH_DRAFT_SLIDING_WINDOW / SPLASH_DRAFT_ATTENTION_TILE_K64
+                                           : SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
+  }
   // `lanes` lanes' plan whose attention core splits each (lane, query
-  // group)'s history `splits` ways (1 to SPLASH_DRAFT_ATTENTION_MOST_SPLITS).
-  [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits);
+  // group)'s history `splits` ways (1 to maximumSplits(tile): at the K64 tile,
+  // one to the ring's tiles).
+  [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits,
+                                               DraftAttentionTile tile = DraftAttentionTile::K128);
 
   static void addConvolution(metal::CommandGraph &graph,
                              DraftConvolutionBuffers buffers,

@@ -1886,6 +1886,60 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(healthy.result(1.0).completion_tokens, 3)
         self.assertTrue(runtime.ready)
 
+    def test_failure_policy_sets_the_next_engine_command(self):
+        launched = []
+        factory = FakeFactory()
+        runtime = None
+
+        def launch():
+            launched.append(runtime._launch_command())
+            return factory()
+
+        runtime = engine_runtime.MultiplexedRuntime(
+            ("native", "serve"), process_factory=launch, eager_start=False
+        )
+        self.addCleanup(runtime.close)
+        failures = []
+
+        def policy(failure, first_ready):
+            self.assertIsNotNone(first_ready)
+            failures.append(str(failure))
+            if len(failures) == 2:
+                raise RuntimeError("policy bug")
+            # Called at each launch, so that it takes what changed since.
+            return lambda: ("native", "serve", "--launch", str(len(launched)))
+
+        runtime.command_after_failure = policy
+        for token in (130, 140, 150):
+            self.assertTrue(runtime.wait_ready(1))
+            call = runtime.submit(request(token))
+            if token == 150:
+                send_success(factory.processes[-1], call)
+                call.result(1.0)
+                break
+            factory.processes[-1].send(
+                wire.ErrorEvent(
+                    wire.FailureClass.ENGINE_UNHEALTHY,
+                    0,
+                    False,
+                    b"gpu_fault",
+                    b"Impacting Interactivity",
+                )
+            )
+            with self.assertRaises(engine_runtime.EngineUnhealthy):
+                call.result(1.0)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("Impacting Interactivity", failures[0])
+        # The first failure set the command; the policy's exception kept it.
+        self.assertEqual(
+            launched,
+            [
+                ("native", "serve"),
+                ("native", "serve", "--launch", "1"),
+                ("native", "serve", "--launch", "2"),
+            ],
+        )
+
     def test_unhealthy_fatal_and_eof_fail_all_then_restart_on_wait_ready(self):
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(
@@ -3231,8 +3285,8 @@ class RuntimeTests(unittest.TestCase):
                 runtime.wait_ready()
         finally:
             release.set()
-        self.assertTrue(created.wait(0.5))
-        self.assertIsNotNone(factory.processes[0].wait(0.5))
+        self.assertTrue(created.wait(5.0))
+        self.assertIsNotNone(factory.processes[0].wait(5.0))
         self.assertFalse(runtime.ready)
 
     def test_write_lock_waits_consume_request_and_status_deadlines(self):

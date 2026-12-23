@@ -33,13 +33,15 @@ namespace splash::model {
 // (ops::MessageGate::scratchBytes), its counters zero between calls; zero
 // rows, which the MoE adds its weighted sum to
 // (ops::MoeBuffers::residual); the relative attention's counters
-// (ops::RelativeAttention::kCountersBytes, zero between layers); and a decode
+// (ops::RelativeAttention::kCountersBytes, zero between layers); a decode
 // step's convolution inputs of every application, rows of stateColumns()
 // values, which its commit reads, and, for prompts too, each weight layer's
 // bias table (ops::RelativeAttention::writeBiasTable), which the steps write
-// from the weights (Inkling2LoopSteps::writeConstants). Non-overlapping
-// mix/gate and attention tensors share one page-aligned transient region
-// past the persistent tensors.
+// from the weights (Inkling2LoopSteps::writeConstants); and, only with a LoRA
+// adapter (geometry.loraRank, Apple7/8), its low-rank rows (fp32,
+// [rows][loraRank]), a view of their own that no other tensor shares.
+// Non-overlapping mix/gate and attention tensors share one page-aligned
+// transient region past the persistent tensors.
 struct Inkling2LoopScratch final {
   metal::MetalBuffer stack;
   metal::MetalBuffer previous;
@@ -63,6 +65,9 @@ struct Inkling2LoopScratch final {
   metal::MetalBuffer tape;
   metal::MetalBuffer attentionCounters;
   metal::MetalBuffer biasTables;
+  // A LoRA adapter's low-rank rows, [rows][QwenTargetGeometry::loraRank] fp32;
+  // empty without an adapter.
+  metal::MetalBuffer lora;
   // The rows each plane of `stack` and `previous` holds.
   uint32_t planeRows = 0;
 };

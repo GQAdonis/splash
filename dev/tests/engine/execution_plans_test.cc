@@ -1,4 +1,5 @@
 #include "TestChecks.hpp"
+#include "metal/abi/HyperConnection.h"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "TestFamilies.hpp"
@@ -13,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -150,11 +152,6 @@ void baselinePlans() {
         covers(stride, scaled.workspace(), 1, attentionFields);
       }
     }
-    for (auto shape : draftShapes) {
-      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-        covers(stride, plans.draftAttention(shape, lanes).workspace(), lanes, draftFields);
-    }
     for (auto shape : moeShapes) {
       // A bound holds the plan of every step up to its rows: a decode step's
       // and a prompt chunk's.
@@ -177,6 +174,63 @@ void baselinePlans() {
                 "MoE decode baseline changed");
       }
     }
+  }
+}
+
+void draftAttentionPlans() {
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const bool small = family < 9;
+    const auto tile = small ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
+    const uint32_t mostSplits = small ? 32 : 16;
+    const std::string_view pipeline = small ? "draft_attention_bf16_split_k64" : "draft_attention_bf16_split";
+    require(static_cast<uint32_t>(tile) == (small ? 64U : 128U) && DraftAttention::maximumSplits(tile) == mostSplits,
+            "the draft's ring tile or split limit changed");
+    for (auto shape : draftShapes) {
+      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
+      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        const auto plan = plans.draftAttention(shape, lanes);
+        require(plan.tile() == tile && plan.splitPipeline() == pipeline && plan.splits() == 4,
+                "a draft decode took the wrong split tile or count for its GPU");
+        const auto workspace = plan.workspace();
+        covers(stride, workspace, lanes, draftFields);
+        require(workspace.groupedQueriesBytes == uint64_t{lanes} * (65536 + 8 * 4 * 16640),
+                "a draft decode changed its grouped queries or partials");
+      }
+      const auto bounded = DraftAttention::plan(shape, 1, mostSplits, tile);
+      require(bounded.workspace().groupedQueriesBytes == 65536 + uint64_t{mostSplits} * 8 * 16640,
+              "the draft workspace does not hold its maximum split count");
+      for (const uint32_t splits : {0U, mostSplits + 1})
+        rejects([&] { (void)DraftAttention::plan(shape, 1, splits, tile); },
+                "a draft attention plan splits a ring into 1 to its tiles", "an impossible split count was accepted");
+    }
+    // Wide Apple7/8 GPUs double a single request's splits on low-group drafts
+    // (e.g. 16 query heads = 4 groups) when 4 splits would under-fill the GPU;
+    // batched drafts, narrow GPUs and Apple9+ keep 4 splits.
+    const DraftAttentionShape narrowDraft{2048, 512, 2560, 2048, 16, 2, 128, true};
+    DeviceCapabilities wide = device(family);
+    wide.gpuCoreCount = 32;
+    const ExecutionPlans widePlans(wide, Int8Activations::On);
+    const auto wideStride = widePlans.draftAttentionWorkspacePerLane(narrowDraft);
+    const auto wideLane1 = widePlans.draftAttention(narrowDraft, 1);
+    const auto wideLane2 = widePlans.draftAttention(narrowDraft, 2);
+    require(wideLane1.splits() == (small ? 8U : 4U) && wideLane2.splits() == 4U,
+            "wide GPU split scaling for narrow draft attention changed");
+    covers(wideStride, wideLane2.workspace(), 2, draftFields);
+    DeviceCapabilities binned = device(family);
+    binned.gpuCoreCount = 14;
+    const ExecutionPlans binnedPlans(binned, Int8Activations::On);
+    require(binnedPlans.draftAttention(narrowDraft, 1).splits() == 4U,
+            "binned GPU should keep 4 draft attention splits");
+    // A 64-core Ultra has room for doubled splits at 2 and 3 requests too, but
+    // only a single request doubles.
+    DeviceCapabilities ultra = device(family);
+    ultra.gpuCoreCount = 64;
+    const ExecutionPlans ultraPlans(ultra, Int8Activations::On);
+    require(ultraPlans.draftAttention(narrowDraft, 1).splits() == (small ? 8U : 4U) &&
+                ultraPlans.draftAttention(narrowDraft, 2).splits() == 4U &&
+                ultraPlans.draftAttention(narrowDraft, 3).splits() == 4U,
+            "batched draft attention should keep 4 splits on an Ultra");
   }
 }
 
@@ -290,16 +344,27 @@ void decodeStepsRoundNoActivations() {
 // 32-row tiles past that.
 void ggufMoePlans() {
   const MoeShape shape = routedShape;
-  // A GPU family and the cores its device reports (none: kAssumedGpuCores).
-  for (const auto [family, reportedCores] :
-       {std::pair{9U, 0U}, {9U, 11U}, {9U, 10U}, {9U, 60U}, {9U, 80U}, {10U, 0U}, {11U, 0U}}) {
+  // A GPU family, the cores its device reports (none: kAssumedGpuCores) and
+  // its GGUF expert tile: Apple7/8's MMA passes, the staged tiles elsewhere.
+  struct Device final {
+    uint32_t family, reportedCores;
+    MoeGgufTile expected;
+  };
+  for (const auto [family, reportedCores, expected] :
+       {Device{7, 0, MoeGgufTile::Mma}, Device{8, 0, MoeGgufTile::Mma}, Device{9, 0, MoeGgufTile::Staged},
+        Device{9, 11, MoeGgufTile::Staged}, Device{9, 10, MoeGgufTile::Staged}, Device{9, 60, MoeGgufTile::Staged},
+        Device{9, 80, MoeGgufTile::Staged}, Device{10, 0, MoeGgufTile::Staged}, Device{11, 0, MoeGgufTile::Staged}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = reportedCores;
     ExecutionPlans plans(capabilities, Int8Activations::On);
-    const auto tile = [&](uint32_t rows) { return family == 9 && rows <= 32 ? 8U : 32U; };
+    require(plans.moe(shape, kRouterFormat, 8, StepKind::Decode).configuration().ggufTile == expected,
+            "GGUF expert tile is not the MMA tile below Apple9 and the staged tile from it");
+    // Apple7/8 take Apple9's tiles, on their MMA passes.
+    const auto tile = [&](uint32_t rows) { return family <= 9 && rows <= 32 ? 8U : 32U; };
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
-      require(plan.tileRows() == tile(lanes * 8) && plan.readsInPlace() == (family != 9 || lanes == 1) &&
+      // Apple7/8's MMA passes read no step in place (MoePlan::narrow).
+      require(plan.tileRows() == tile(lanes * 8) && plan.readsInPlace() == (family >= 10 || (family == 9 && lanes == 1)) &&
                   plan.configuration().router.tile == FloatTile::Simdgroup,
               "GGUF MoE decode plan left its tiles");
       covers(plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode), plan.workspace(), 1, kMoeWorkspaceFields);
@@ -314,8 +379,9 @@ void ggufMoePlans() {
       const MoeWorkspace bound = plans.moeWorkspace(shape, routerFormat, 2048, StepKind::Prefill);
       for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, 2048U}) {
         const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Prefill);
-        const FloatTile router = family != 9 && rows >= first ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup;
-        require(plan.tileRows() == tile(rows) && plan.configuration().router.tile == router,
+        const FloatTile router = family >= 10 && rows >= first ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup;
+        require(plan.tileRows() == tile(rows) && plan.configuration().router.tile == router &&
+                    plan.configuration().ggufTile == expected,
                 "GGUF MoE prefill plan left its tiles");
         covers(bound, plan.workspace(), 1, kMoeWorkspaceFields);
       }
@@ -365,6 +431,9 @@ void ggufMoePlans() {
     rejects([&] { (void)MoE::plan(block, 16, MoeConfig{MoeExpertTile::M16}); },
             "16-row passes run one shared slice alone",
             "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 16-row tiles was accepted");
+  // Apple7/8's MMA passes are compiled for 8- and 32-row tiles alone.
+  rejects([&] { (void)MoE::plan(shape, 8, {.expertTile = MoeExpertTile::M16, .ggufTile = MoeGgufTile::Mma}); },
+          "no 16-row, matrix or int8 MMA passes", "a MoE plan on 16-row MMA tiles was accepted");
 }
 
 // A dense decode lane of two tiles takes a history split per the device's
@@ -703,7 +772,7 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
   const kv::Layout layout{.attentionLayers = 1, .kvHeads = RelativeAttention::kKvHeads,
                           .headDimension = RelativeAttention::kHeadDimension, .format = kv::Format::Int8};
   uint32_t apart = 0;
-  for (const uint32_t family : {9U, 10U, 11U})
+  for (const uint32_t family : {7U, 8U, 9U, 10U, 11U})
     for (uint32_t cores = 1; cores <= 80; ++cores) {
       DeviceCapabilities capabilities = device(family);
       capabilities.gpuCoreCount = cores;
@@ -722,9 +791,10 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
             {.windowTokens = window}, StepKind::Decode,
             forced ? std::optional(forced) : std::nullopt);
         require(!plan.storesApart(), "a decode step of one part a KV head stores its K/V in a dispatch of its own");
-        const std::string end = std::string(family == 9 ? "_pairs" : "") + "_lanes" + (window ? "_w1023" : "");
+        const std::string end =
+            std::string(family < 9 ? "_register" : family == 9 ? "_pairs" : "") + "_lanes" + (window ? "_w1023" : "");
         require(std::set{plan.pipeline(), plan.alternate()} ==
-                    std::set{"relative_attention_q8" + end, family == 9 ? "" : "relative_attention_q8q" + end},
+                    std::set{"relative_attention_q8" + end, family <= 9 ? "" : "relative_attention_q8q" + end},
                 "a decode step picks a kernel that a start after another history does not create");
         for (uint32_t lane = 0; lane < lanes; ++lane) {
           const RelativeAttentionPlan::Sequence &sequence = plan.sequences()[lane];
@@ -809,6 +879,7 @@ int main() {
     int8ActivationsSetting();
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
+    draftAttentionPlans();
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();

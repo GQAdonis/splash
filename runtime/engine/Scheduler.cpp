@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 
 namespace splash::engine {
@@ -13,6 +14,22 @@ bool awaitingAdmission(Phase phase) noexcept {
 }
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
+// The most rows past a multiple of the tail alignment that a prompt's last
+// command leaves to one of their own: the decode tiles' rows, unless that
+// takes the command below the model's least rows (the Neural Engine FFN
+// split's least chunk), where it would run its FFN on the GPU alone.
+constexpr uint32_t kPrefillTailRows = 32;
+// The rows a last chunk on Apple7/8's GPU alone leaves to a command of their
+// own. Its 64-row MMA prefill tile and the staged tiles of up to 32 rows take
+// a part-filled tile's time whatever rows it holds: on a 32-core M1 Max with
+// Qwen3.8-27B an append of 33 to 64 rows took 595 ms and one of 65 to 96
+// 930, where 32 rows take 325, 24 take 260 and 16 take 205. So up to 16 rows
+// past 32 and up to 24 past a multiple of 64 run after the whole tiles.
+constexpr uint32_t shortTailRows(uint32_t rows) noexcept {
+  if (rows > 32 && rows <= 48) return rows - 32;
+  const uint32_t tail = rows % 64;
+  return rows > 64 && tail <= 24 ? tail : 0;
+}
 // A command cuts a prompt only after whole attention tiles of its rows, or at
 // the prompt's end, as a group's chunk cuts a lane (model::chunkPartRows).
 // Attention tiles each sequence's rows from its first, and a sparse tile walks
@@ -87,7 +104,16 @@ Scheduler::Scheduler(SchedulerConfig config, const model::CommandLimits &limits,
   // The fewest rows of the faster path start the unit's cuts (rowsWithin).
   if (!limits_.minimumUnitRows)
     throw std::invalid_argument("a prefill command's faster path must take at least a row");
+  if (!(config_.isolatedBoundMilliseconds > 0.0))
+    throw std::invalid_argument("the isolated prefill bound must be positive");
+  if (!config_.isolatedBuffers)
+    throw std::invalid_argument("a prefill command has at least one buffer");
+  if (config_.contendedFloorRows && !isValidContendedFloorRows(config_.contendedFloorRows))
+    throw std::invalid_argument("the contended prefill floor must be a power of two in [" +
+                                std::to_string(kMinimumContendedPrefillRows) + ", " + std::to_string(kChunk) + "]");
   counters_.decodeGapTargetMilliseconds = config_.decodeGapMilliseconds;
+  counters_.prefillBoundMilliseconds = config_.isolatedBoundMilliseconds;
+  counters_.reportPrefillBound = config_.reportPrefillBound;
 }
 
 void Scheduler::submit(RequestSpec request) {
@@ -609,7 +635,8 @@ void PrefillCost::observe(uint64_t rows, uint64_t pairs, double milliseconds) no
 PrefillCost::Line Scheduler::lineOf(uint64_t rows) const {
   const bool faster = split(rows);
   const std::optional<PrefillCost::Line> own = costs_[faster].line(), other = costs_[!faster].line();
-  return own ? *own : other ? *other : PrefillCost::Line{.row = config_.decodeGapMilliseconds / kFloorRows};
+  const uint32_t floor = config_.contendedFloorRows ? config_.contendedFloorRows : kFloorRows;
+  return own ? *own : other ? *other : PrefillCost::Line{.row = config_.decodeGapMilliseconds / floor};
 }
 
 double Scheduler::predicted(std::span<const model::PrefillLane> lanes) const {
@@ -640,7 +667,13 @@ uint32_t Scheduler::rowsWithin(model::PrefillLane lane, double milliseconds, uin
 
 std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
   // The cut as its declaration states it: floor, unit, then the rest's cases.
-  const uint32_t least = limits_.minimumUnitRows, floor = std::max(kFloorRows, tilesUp(least));
+  // The floor: kFloorRows (on Apple7/8 the contended floor,
+  // SchedulerConfig::contendedFloorRows), or with the Neural Engine FFN split
+  // its least rows where more, so that the split takes a contended prompt's
+  // commands as it takes its chunks.
+  const uint32_t least = limits_.minimumUnitRows;
+  const uint32_t floor =
+      std::max(config_.contendedFloorRows ? config_.contendedFloorRows : kFloorRows, tilesUp(least));
   const double gap = config_.decodeGapMilliseconds;
   const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, gap, most);
   const uint32_t unit = std::min(std::max(fits, floor), most);
@@ -656,6 +689,43 @@ std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t m
   if (unit < remaining && remaining - unit < least && remaining <= most)
     return {remaining, UnitCause::Rest};
   return {unit, unit > fits ? UnitCause::Floor : UnitCause::Cut};
+}
+
+uint32_t Scheduler::isolatedRows(const Lane &leader) const {
+  if (!measured_ || !std::isfinite(config_.isolatedBoundMilliseconds) || measured_->milliseconds <= 0.0)
+    return kChunk;
+  // As cutRows: the last command's time a row, more where this lane's layers
+  // reach more pairs than its heaviest did. Its fixed part counts as rows,
+  // which only lowers the bound's rows.
+  const model::PrefillLane probe{leader.processed, measured_->rows, leader.shape.indexPages};
+  const double pairs = double(layerPairs({&probe, 1}));
+  const double deeper =
+      measured_->layerPairs && pairs > double(measured_->layerPairs) ? double(measured_->layerPairs) / pairs : 1.0;
+  const double fitting = measured_->rows * config_.isolatedBoundMilliseconds * config_.isolatedBuffers /
+                         measured_->milliseconds * deeper;
+  if (fitting >= kChunk)
+    return kChunk;
+  // With tail alignment the bound keeps the most whole multiples of it that
+  // fit, rather than halving: on an M1 Max a whole-command bound of 2 s at
+  // 10K of context halved to 256-row commands where 384 rows fit.
+  if (const uint32_t align = config_.tailAlignment; align && fitting >= align)
+    return static_cast<uint32_t>(fitting) / align * align;
+  uint32_t rows = kChunk;
+  while (rows > kMinimumPrefillRows && rows > fitting)
+    rows /= 2;
+  return rows;
+}
+
+uint32_t Scheduler::trimmedTail(const Lane &leader, uint32_t rows) const {
+  const uint32_t align = config_.tailAlignment, least = limits_.minimumUnitRows;
+  const uint32_t tail = align ? rows % align : 0;
+  if (rows != leader.remaining() || rows <= 2 * align || !tail || tail > kPrefillTailRows)
+    return align && rows == leader.remaining() && !(least > 1 && rows >= least) ? rows - shortTailRows(rows) : rows;
+  // Apple7/8 run a chunk's projections in 128-row tiles and the Neural
+  // Engine split in functions every 128 rows: on an M1 Max with Qwen3.8-27B,
+  // a 288-row append took 2153 ms in one command and 1907 ms as 256 rows and
+  // 32.
+  return least > 1 && rows >= least && rows - tail < least ? rows : rows - tail;
 }
 
 std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
@@ -691,18 +761,31 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
                  .longPrompt = leader.overdue && longPrompt(leader) &&
                                (std::ranges::any_of(std::span(ready).subspan(1), passed) ||
                                 std::ranges::any_of(waiting, passed))};
-  std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
+  // On Apple7/8 a prompt's last command leaves a short tail to one of its own
+  // (trimmedTail), after a multiple of 32, 64 or 128 rows: whole attention
+  // tiles.
+  std::vector<model::PrefillLane> lanes{
+      {leader.processed, trimmedTail(leader, ownRows(leader)), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
   // Joiners never take a unit past its rows, those its chunks end with empty
   // included: a group's or a chunk, a promotion's while a request of a higher
   // own priority waits behind it; nor a cut one past G or its leader's time.
-  const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
+  // An isolated command, a promotion's included, stays within the isolated
+  // bound (isolatedRows, unbounded but on Apple7/8); a group, whose passes
+  // already end its command buffers, keeps its rows. Only a cut or a
+  // promotion's chunk counts (scheduler.bound_cuts), not the isolated bound:
+  // a promotion's chunk lowers only a group's rows.
+  const bool promotion = !cut && bounded(*leader.request);
+  const uint32_t unitRows = cut         ? (bounded(*leader.request) ? kChunk : groupRows(leader))
+                            : promotion ? (group ? kChunk : isolatedRows(leader))
+                            : group     ? groupRows(leader)
+                                        : isolatedRows(leader);
   uint32_t rows = std::min(unitRows, lanes.front().rows);
   if (cut)
     std::tie(rows, result.unit.cause) = cutRows(leader, rows);
-  result.boundCuts += rows < lanes.front().rows;
+  result.boundCuts += rows < lanes.front().rows && (cut || (promotion && group));
   lanes.front().rows = rows;
   const double budget = cut ? std::max(config_.decodeGapMilliseconds, predicted(lanes)) : 0.0;
   uint32_t passes = passesFor(lanes, group);

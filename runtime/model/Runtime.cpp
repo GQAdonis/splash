@@ -1539,7 +1539,7 @@ struct Runtime::Impl {
         {.target_rows = rotatedRows,
          .draft_rows = draftRows,
          .target_scale = geometry.target.ropeScaling.attentionFactor()},
-        kPrefillRows, geometry.target.rotaryPairs);
+        kPrefillRows, operators.calibration().simdgroupMma, geometry.target.rotaryPairs);
   }
 
   // A constrained lane keeps its final prompt row, which prefill leaves at
@@ -2177,7 +2177,7 @@ struct Runtime::Impl {
     auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, 0); };
     ops::RoPE::addDraftRangeTables(graph, p(PrefillTensor::DraftInverseFrequencies),
                                    p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
-                                   rebuild.rows, rebuild.begin, kPrefillRows);
+                                   rebuild.rows, rebuild.begin, kPrefillRows, operators.calibration().simdgroupMma);
     draftModel.addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
                                  states.draft(lane), rebuild.rows, rebuild.begin);
   }
@@ -3468,7 +3468,8 @@ struct Runtime::Impl {
                                prefillArena->get(PrefillTensor::TargetInverseFrequencies),
                                decodeArena->lanesRows(TargetTensor::RopeCos, step.lanes),
                                decodeArena->lanesRows(TargetTensor::RopeSin, step.lanes), step,
-                               geometry.target.ropeScaling.attentionFactor(), geometry.target.rotaryPairs);
+                               geometry.target.ropeScaling.attentionFactor(), operators.calibration().simdgroupMma,
+                               geometry.target.rotaryPairs);
   }
 
   // A stop token or the last budgeted token needs no target work of its own:
@@ -4936,6 +4937,16 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   entry.lookup = LookupIndex();
   entry.lookup.append(entry.tokens);
   entry.lookup.append({&anchor, 1});
+}
+
+uint32_t Runtime::prefillCommandBuffers() const noexcept {
+  return impl_->operators.calibration().simdgroupMma
+             ? std::max<uint32_t>(1, impl_->geometry.target.kvLayout.attentionLayers)
+             : 1;
+}
+
+uint32_t Runtime::prefillTailAlignment() const noexcept {
+  return impl_->operators.calibration().simdgroupMma ? 128 : 0;
 }
 
 void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items) {

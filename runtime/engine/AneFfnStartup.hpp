@@ -21,7 +21,7 @@ struct AneFfnSetting final {
   // (ops::ane_ffn::nearestUnits), over chunks of `minimumRows` rows or more.
   struct Given final {
     double share = 0.0;
-    uint32_t minimumRows = ops::AneFfn::kMinimumRows; // one step's least function, as calibration's
+    std::optional<uint32_t> minimumRows{};
   };
   bool enabled = true;
   std::optional<Given> given;
@@ -59,6 +59,7 @@ struct AneFfnModel final {
   // The channel units of the split (ops::AneFfn::units), and its FFN layers,
   // one a layer of the target.
   uint32_t units = 0, layers = 0;
+  bool simdgroupMma = false;
   // The split's Metal memory with the ANE taking at most `aneUnits` of them
   // in either kind of command.
   std::function<uint64_t(uint32_t aneUnits)> plannedBytes;

@@ -13,11 +13,15 @@
 // it is where it is not, which reads no packed row (`packed_qkv` may be
 // null). Written, where `writes`, at row `output` of `hidden` (QHeads x
 // HeadDim elements a row) and, with Table, of the out-projection's Table16
-// input and its sums too: a thread of the first HeadDim / 2 a pair of the
-// row's elements, whole simdgroups a 64-element span, from `pairs`, which
-// holds every thread's element. `writes` is the threadgroup's, which every
-// thread reaches.
-template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, bool Table, bool GatesAfterQueries = false>
+// input and its sums too (SplashAttentionTable16, or SplashAttentionTable16F:
+// Table16F's fp32 elements, Apple7/8's register tile, through the same
+// binding): a thread of the first HeadDim / 2 a pair of the row's elements,
+// whole simdgroups a 64-element span, from `pairs`, which holds every
+// thread's element. `writes` is the threadgroup's, which every thread reaches.
+constant constexpr uint SplashAttentionTable16 = 1;
+constant constexpr uint SplashAttentionTable16F = 2;
+
+template <uint QHeads, uint KHeads, uint HeadDim, bool Gated, uint Table, bool GatesAfterQueries = false>
 inline void splash_attention_output_row(bfloat value, device const bfloat *packed_qkv, device bfloat *hidden,
                                         device bfloat *table, device float *sums, ulong packed, ulong output,
                                         uint query_head, uint dimension, bool writes, threadgroup bfloat *pairs) {
@@ -42,9 +46,14 @@ inline void splash_attention_output_row(bfloat value, device const bfloat *packe
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (writes && dimension < HeadDim / 2) {
       const uint first = query_head * HeadDim + 2 * dimension;
-      gguf_sg::Table16::write(table + output / 8 * Width * 8,
-                              sums + output / 8 * gguf_sg::Table16::sums_per_tile(Width), Width, first / 64,
-                              output % 8, dimension % 32, pairs[2 * dimension], pairs[2 * dimension + 1]);
+      if constexpr (Table == SplashAttentionTable16F)
+        gguf_sg::Table16F::write(reinterpret_cast<device float *>(table) + output / 8 * Width * 8,
+                                 sums + output / 8 * gguf_sg::Table16F::sums_per_tile(Width), Width, first / 64,
+                                 output % 8, dimension % 32, pairs[2 * dimension], pairs[2 * dimension + 1]);
+      else
+        gguf_sg::Table16::write(table + output / 8 * Width * 8,
+                                sums + output / 8 * gguf_sg::Table16::sums_per_tile(Width), Width, first / 64,
+                                output % 8, dimension % 32, pairs[2 * dimension], pairs[2 * dimension + 1]);
     }
   }
 }

@@ -79,6 +79,13 @@ model::CommandLimits reported(const test::TimingProfile &profile, model::Command
   return commandLimits;
 }
 
+// The M1 rules' tests give the model's least rows themselves (the Neural
+// Engine split's, e.g. 280), where reported() takes the profile's.
+model::CommandLimits withLeastRows(model::CommandLimits commandLimits, uint32_t leastRows) {
+  if (leastRows > 1) commandLimits.minimumUnitRows = leastRows;
+  return commandLimits;
+}
+
 RequestSpec request(uint64_t id, uint32_t prompt, RequestPriority priority = RequestPriority::Normal) {
   return {id, priority, prompt};
 }
@@ -113,6 +120,17 @@ std::string at(const test::TimingProfile &profile) {
   return std::string(profile.name) + " at u " + std::to_string(int(profile.turnaroundMilliseconds)) + " ms";
 }
 
+// This fork's M1 prefill rules (SchedulerConfig's isolated bound, tail
+// alignment and contended floor), and the command limits they plan with.
+struct M1Rules final {
+  model::CommandLimits limits{};
+  double isolatedBoundMilliseconds = kUnboundedPrefillCommand;
+  uint32_t isolatedBuffers = 1;
+  bool reportPrefillBound = false;
+  uint32_t tailAlignment = 0;
+  uint32_t contendedFloorRows = 0;
+};
+
 // A target, its scheduler and what the engine gives the scheduler: the
 // lanes' shapes, the lanes left out, the command between its passes, which
 // run() keeps as the engine's PassCommand does, for admission the starts
@@ -125,6 +143,17 @@ public:
                double decodeShare = kDecodeShare, std::function<double()> residentShare = {}, double gap = kGap)
       : work(profile, std::move(residentShare)), commandLimits(reported(profile, commandLimits)),
         scheduler({.decodeShare = decodeShare, .decodeGapMilliseconds = gap}, this->commandLimits, work) {}
+  // A target whose scheduler also takes this fork's M1 prefill rules
+  // (isolated bound, tail alignment, contended floor) from `rules`.
+  Sim(const test::TimingProfile &profile, const M1Rules &rules)
+      : work(profile), commandLimits(withLeastRows(reported(profile, rules.limits), rules.limits.minimumUnitRows)),
+        scheduler({.decodeGapMilliseconds = kGap,
+                   .isolatedBoundMilliseconds = rules.isolatedBoundMilliseconds,
+                   .isolatedBuffers = rules.isolatedBuffers,
+                   .reportPrefillBound = rules.reportPrefillBound,
+                   .tailAlignment = rules.tailAlignment,
+                   .contendedFloorRows = rules.contendedFloorRows},
+                  this->commandLimits, work) {}
 
   test::TimedWork work;
   model::CommandLimits commandLimits;
@@ -3099,6 +3128,115 @@ void testAnAbandonedCommandsRowsCountOnce() {
 // A higher priority's decode runs between a command's passes without abandoning
 // it; a higher priority's prompt supersedes the command, cannot commit beside
 // it, and runs once it is abandoned, the lanes rerunning from a first pass.
+// ---- This fork's M1 prefill rules -----------------------------------------
+
+// Runs lane `id`'s first command, `rows` rows from position 0 that finish its
+// prompt, in `milliseconds`, and drops the lane: the command the next ones
+// are sized from.
+void measureACommand(Sim &sim, uint64_t id, uint32_t rows, double milliseconds) {
+  sim.lane(id, 0, rows);
+  const BatchPlan plan = sim.plan();
+  require(rowsOf(plan) == rows, "the measured command did not run its rows");
+  completePrefill(sim, plan, {.wallMilliseconds = milliseconds});
+  sim.scheduler.cancel(id);
+  sim.scheduler.remove(id);
+}
+
+// An isolated command holds the rows the last command's time a row fits in
+// the bound per buffer times the buffers: at 5 ms a row two seconds fit 400
+// rows, halved from a chunk to 256, and with 128-row tail alignment the most
+// whole multiples, 384; four buffers fit 1600 rows, 1024 halved and 1536
+// aligned. Unbounded, or before any command was measured, a chunk.
+void testIsolatedPrefillStaysWithinItsBound() {
+  struct Case final {
+    uint32_t buffers, alignment, rows;
+  };
+  for (const auto [buffers, alignment, rows] :
+       {Case{1, 0, 256}, Case{1, 128, 384}, Case{4, 0, 1024}, Case{4, 128, 1536}}) {
+    Sim sim(test::kDense27B, {.limits = limits(),
+                              .isolatedBoundMilliseconds = kDefaultPrefillCommandMilliseconds,
+                              .isolatedBuffers = buffers,
+                              .tailAlignment = alignment});
+    measureACommand(sim, 1, kChunk, 5.0 * kChunk);
+    sim.lane(2, 0, 20'000);
+    const BatchPlan plan = sim.plan();
+    require(plan.width() == 1 && rowsOf(plan) == rows && sim.scheduler.snapshot().boundCuts == 0,
+            "an isolated command of " + std::to_string(buffers) + " buffers, alignment " +
+                std::to_string(alignment) + " took " + std::to_string(rowsOf(plan)) + " rows");
+  }
+  Sim unbounded(test::kDense27B, M1Rules{.limits = limits()});
+  measureACommand(unbounded, 1, kChunk, 5.0 * kChunk);
+  unbounded.lane(2, 0, 20'000);
+  require(rowsOf(unbounded.plan()) == kChunk, "an unbounded isolated command took less than a chunk");
+  Sim first(test::kDense27B, {.limits = limits(), .isolatedBoundMilliseconds = kDefaultPrefillCommandMilliseconds});
+  first.lane(2, 0, 20'000);
+  require(rowsOf(first.plan()) == kChunk, "the first isolated command took less than a chunk");
+  require(first.scheduler.snapshot().prefillBoundMilliseconds == kDefaultPrefillCommandMilliseconds &&
+              std::isinf(unbounded.scheduler.snapshot().prefillBoundMilliseconds),
+          "the snapshot did not report the isolated bound");
+}
+
+// With tail alignment a prompt's last command a few rows past a multiple of
+// it ends on the multiple: 288 rows run as 256, leaving 32. More than 32
+// past (300), at most two multiples (256 + 16 is 272, past two: 256), and no
+// alignment keep their rows, as does a command whose trim would fall below
+// the model's least rows (the Neural Engine split's 280 here). Below those
+// least rows a last command also leaves up to 16 rows past 32 and up to 24
+// past a multiple of 64 (40 run as 32, 200 as 192, 150 as 128 under a split
+// from 304 rows), which one the split takes (328) does not.
+void testAlignedPrefillLeavesItsTail() {
+  struct Case final {
+    uint32_t prompt, alignment, leastRows, rows;
+  };
+  for (const auto [prompt, alignment, leastRows, rows] :
+       {Case{288, 128, 1, 256}, Case{272, 128, 1, 256}, Case{300, 128, 1, 300}, Case{200, 128, 1, 192},
+        Case{288, 0, 1, 288}, Case{288, 128, 280, 288}, Case{2048 + 300, 128, 1, kChunk},
+        Case{40, 128, 1, 32}, Case{48, 128, 1, 32}, Case{49, 128, 1, 49}, Case{32, 128, 1, 32},
+        Case{70, 128, 1, 64}, Case{88, 128, 1, 64}, Case{89, 128, 1, 89}, Case{136, 128, 1, 128},
+        Case{150, 128, 304, 128}, Case{40, 0, 1, 40}, Case{70, 0, 1, 70}, Case{328, 128, 304, 328}}) {
+    model::CommandLimits commandLimits = limits();
+    commandLimits.minimumUnitRows = leastRows;
+    Sim sim(test::kDense27B, {.limits = commandLimits, .tailAlignment = alignment});
+    sim.lane(1, 0, prompt);
+    const uint32_t planned = rowsOf(sim.plan());
+    require(planned == rows, "a " + std::to_string(prompt) + "-row prompt at alignment " + std::to_string(alignment) +
+                                 " and least rows " + std::to_string(leastRows) + " ran " +
+                                 std::to_string(planned) + " rows");
+  }
+}
+
+// A contended cut stops at the floor: 512 rows by default, or one given,
+// before any command was measured; never below the model's least rows.
+// M1 and M2 (Apple GPU families 7 and 8) default to 256.
+void testTheContendedFloorIsConfigured() {
+  struct Case final {
+    uint32_t floor, leastRows, rows;
+  };
+  for (const auto [floor, leastRows, rows] :
+       {Case{0, 1, 512}, Case{256, 1, 256}, Case{64, 1, 64}, Case{256, 384, 384}}) {
+    model::CommandLimits commandLimits = limits();
+    commandLimits.minimumUnitRows = leastRows;
+    Sim sim(test::kDense27B, {.limits = commandLimits, .contendedFloorRows = floor});
+    sim.decoder(1);
+    sim.lane(2, 0, 20'000);
+    completeDecode(sim);
+    const BatchPlan plan = sim.plan();
+    require(plan.kind == WorkKind::Prefill && rowsOf(plan) == rows,
+            "a contended cut at floor " + std::to_string(floor) + " took " + std::to_string(rowsOf(plan)) +
+                " rows");
+  }
+  require(defaultContendedFloorRows(7) == 256 && defaultContendedFloorRows(8) == 256 &&
+              defaultContendedFloorRows(9) == 512 && defaultContendedFloorRows(10) == 512,
+          "the contended floor's family defaults moved");
+  for (const uint32_t rows : {32U, 96U, 4096U})
+    rejects([&] { Sim(test::kDense27B, {.limits = limits(), .contendedFloorRows = rows}); },
+            "the contended prefill floor must be a power of two", "an invalid contended floor was accepted");
+  rejects([&] { Sim(test::kDense27B, {.limits = limits(), .isolatedBoundMilliseconds = 0.0}); },
+          "the isolated prefill bound must be positive", "a zero isolated bound was accepted");
+  rejects([&] { Sim(test::kDense27B, {.limits = limits(), .isolatedBuffers = 0}); },
+          "a prefill command has at least one buffer", "an isolated bound over no buffers was accepted");
+}
+
 void testPassesYieldToAHigherPriority() {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(3, 0, 100, RequestPriority::Foreground);
@@ -3179,6 +3317,33 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
               sim.scheduler.priority(2) == RequestPriority::Normal,
           "a prompt of the priority the lane was promoted to abandoned its command, or the lane kept its "
           "promotion past its rows");
+}
+
+// A promotion bound beside a waiting prompt of a higher own priority keeps
+// an isolated command within the isolated bound (Apple7/8's 2 s a Metal
+// command buffer, 384 rows here as in testIsolatedPrefillStaysWithinItsBound),
+// and a lane that runs no group, whose command its chunk bound never lowers,
+// counts no bound cut.
+void testAPromotionKeepsTheIsolatedBound() {
+  Sim sim(test::kDense27B, {.limits = limits(),
+                            .isolatedBoundMilliseconds = kDefaultPrefillCommandMilliseconds,
+                            .isolatedBuffers = 1,
+                            .tailAlignment = 128});
+  measureACommand(sim, 1, kChunk, 5.0 * kChunk);
+  sim.lane(2, 0, 20'000);
+  sim.decoder(3, RequestPriority::Foreground);
+  sim.scheduler.promoteStarved(sim.now, nullptr);
+  sim.now += 10'001.0;
+  sim.scheduler.promoteStarved(sim.now, nullptr);
+  sim.scheduler.cancel(3);
+  sim.scheduler.remove(3);
+  sim.scheduler.submit(request(4, 24, RequestPriority::Foreground));
+  const BatchPlan plan = sim.plan();
+  require(sim.scheduler.priority(2) == RequestPriority::Foreground && plan.items.front().requestId == 2 &&
+              rowsOf(plan) == 384,
+          "a promoted isolated command took " + std::to_string(rowsOf(plan)) + " rows, past its isolated bound");
+  completePrefill(sim, plan, {.wallMilliseconds = 5.0 * rowsOf(plan)});
+  require(sim.scheduler.snapshot().boundCuts == 0, "a promoted isolated command counted a bound cut");
 }
 
 // A promotion runs at most a chunk while a request of a higher own priority
@@ -3409,8 +3574,12 @@ constexpr test::TestCase kTests[] = {
     {"testCommandBetweenPassesHoldsItsLanes", testCommandBetweenPassesHoldsItsLanes},
     {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
+    {"testIsolatedPrefillStaysWithinItsBound", testIsolatedPrefillStaysWithinItsBound},
+    {"testAlignedPrefillLeavesItsTail", testAlignedPrefillLeavesItsTail},
+    {"testTheContendedFloorIsConfigured", testTheContendedFloorIsConfigured},
     {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},
     {"testPromotionBoundsLongGroups", testPromotionBoundsLongGroups},
+    {"testAPromotionKeepsTheIsolatedBound", testAPromotionKeepsTheIsolatedBound},
     {"testAPromotionBetweenPassesYieldsToAHigherPriority", testAPromotionBetweenPassesYieldsToAHigherPriority},
     {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
 };

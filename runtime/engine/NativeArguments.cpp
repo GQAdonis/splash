@@ -12,6 +12,9 @@
 namespace splash::engine {
 namespace {
 
+constexpr uint32_t kMaximumPrefillBoundMilliseconds = 600'000;
+
+
 template <typename T>
 bool parsePositive(std::string_view value, T &result) {
   const char *end = value.data() + value.size();
@@ -75,6 +78,13 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
+double parseAneFfnShare(std::string_view value) {
+  double result = 0.0;
+  if (!parseFinite(value, result) || !(result >= 0.0 && result < 1.0))
+    throw UsageError("--ane-ffn-share requires a share in [0, 1)");
+  return result;
+}
+
 // G in whole milliseconds from 1 to the loop-stall budget
 // (supervision::kLoopStall), past which the server takes a silent engine for
 // hung.
@@ -127,7 +137,7 @@ model::ModelDescriptor inspectModel(const std::filesystem::path &root,
 
 } // namespace
 
-NativeArguments parseNativeArguments(int argc, const char *const *argv) {
+NativeArguments parseNativeArguments(int argc, const char *const *argv, bool apple7Or8) {
   if (argc < 5)
     throw UsageError("serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   NativeArguments result;
@@ -142,6 +152,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("MAX_CACHE_DISK_BYTES must be a nonnegative integer");
   }
   // Options follow as --name value pairs; a missing value fails its check.
+  bool boundPrefill = true;
+  uint32_t prefillBound = 0;
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
@@ -214,6 +226,30 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.kvSpillAlways = true;
     } else if (option == "--ane") {
       result.neuralEngine = enabled();
+    } else if (apple7Or8 && option == "--ane-ffn-share") {
+      result.aneFfnShare = parseAneFfnShare(value);
+    } else if (apple7Or8 && option == "--ane-ffn-minimum-rows") {
+      uint32_t rows = 0;
+      if (!parsePositive(value, rows))
+        throw UsageError("--ane-ffn-minimum-rows requires a positive row count");
+      result.aneFfnMinimumRows = rows;
+    } else if (apple7Or8 && option == "--prefill-mode") {
+      if (value != "bounded" && value != "full")
+        throw UsageError("--prefill-mode requires bounded or full");
+      boundPrefill = value == "bounded";
+    } else if (apple7Or8 && option == "--prefill-bound-ms") {
+      if (!parsePositive(value, prefillBound) || prefillBound > kMaximumPrefillBoundMilliseconds)
+        throw UsageError("--prefill-bound-ms requires 1 to 600000");
+    } else if (apple7Or8 && option == "--prefill-bound-scope") {
+      if (value != "buffer" && value != "command")
+        throw UsageError("--prefill-bound-scope requires buffer or command");
+      result.prefillBoundPerBuffer = value == "buffer";
+    } else if (apple7Or8 && option == "--contended-prefill-rows") {
+      if (!parsePositive(value, result.contendedPrefillRows) ||
+          !isValidContendedFloorRows(result.contendedPrefillRows))
+        throw UsageError("--contended-prefill-rows requires a power of two in [" +
+                         std::to_string(kMinimumContendedPrefillRows) + ", " +
+                         std::to_string(model::ExecutionLimits::prefillTokenBudget) + "]");
     } else if (option == "--ane-calibration") {
       if (value != "again")
         throw UsageError("--ane-calibration requires again");
@@ -246,10 +282,17 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("unexpected argument " + std::string(option));
     }
   }
+  result.prefillCommandMilliseconds = !boundPrefill   ? kUnboundedPrefillCommand
+                                      : prefillBound ? static_cast<double>(prefillBound)
+                                                     : kDefaultPrefillCommandMilliseconds;
   if (result.persistentCache && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--max-cache-disk-writes requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  if (result.aneFfnMinimumRows && !result.aneFfnShare)
+    throw UsageError("--ane-ffn-minimum-rows requires --ane-ffn-share");
+  if (result.aneFfnShare && !result.neuralEngine)
+    throw UsageError("--ane-ffn-share requires --ane on");
   if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
       !result.maxCacheDisk.bytes)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");

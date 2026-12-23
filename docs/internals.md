@@ -1042,7 +1042,11 @@ The rules:
    IQ2 formats and IQ1; `GridLookupOrQ2K`; `UnderFourBits`; `FourBitsOrMore`)
    is below its `RegisterBoundary`: 4 x column tiles x table tiles <
    belowQuarters x cores, a one-pass-eligible gate/up pair's column tiles
-   counting both tensors'. It splits by `registerSplits`. Otherwise the staged
+   counting both tensors'. It splits by `registerSplits`; on Apple7/8 (M1,
+   M2) an MLX affine unit splits instead by `kApple7AffineRegisterLaw` at one
+   table tile's rows in two passes. An MLX affine gate/up pair keeps that split
+   count across register-tile widths of 3 to 32 rows, so a row's sums do not
+   change across those widths. Otherwise the staged
    tile runs at the fewest of 8, 16, 32, 48 or 64 rows (on Apple9 whole 8 up to
    56) that hold the plan's, split by `stagedSplits` (the Apple10 wave law also picks one or two passes for a
    rotated PQ2_0 pair from `onePassFromCores`), its walks spread from
@@ -1173,6 +1177,14 @@ The rules:
    `attentionSplits` gives it, a chunk's parts too (8 on Apple10; never on
    Apple9, whose matrix operations share the FP32 pipe); a command's sequences
    share the choice.
+   On Apple7/8 each dense prefill sequence uses 2^23 row-history pairs as a
+   heuristic for its piece size. The planner halves the size from 2048 rows
+   down to one tile while rows x (history + rows) exceeds that threshold,
+   capping history at the window size for a windowed layer
+   (`ops::prefillAttentionPieceTiles`). Each piece runs its own split and
+   reduce, with the split count planned for the piece size. On an M2 Pro
+   running Qwen3.8-27B, the maximum dispatch time at 32K fell from 489.5 ms
+   to 64.4 ms. The 82K run with pieces measured a maximum of 64.5 ms.
 
    Relative attention (`ops::RelativeAttention`, Inkling-2-Mini's) runs a KV
    head's fused rows, a row each of its three query heads', in parts of up to 32
@@ -1720,7 +1732,8 @@ prompt chunk's sequences (`ops::PagedAttention`, `SplashAttentionSequence`): one
 over all their rows, each sequence's queries staged after the one before it, and a split and a
 reduce for each run of sequences whose splits fit the workspace and, in dense tiles, the 256 a
 dispatch lists (`ops::AttentionPlan`), each sequence's split count as kernel selection, rule 5,
-gives it, or, of a decode step's several dense lanes, the one the device lists for it. A decode
+gives it, or, of a decode step's several dense lanes, the one the device lists for it; on
+Apple7/8 a deep prompt sequence's split and reduce for each of its pieces. A decode
 step's workspace holds the most splits its lanes take together (`ops::PagedAttention::stepSlots`): a
 dense step's as many as one lane's, or as fill eight threadgroups a core where that is more, and one
 for every other lane, 26 MB at four lanes of Qwen3.8-27B; a sparse step's as many as fill four
@@ -2129,7 +2142,13 @@ prefill tiles' stride over the planes' rows. The Neural Engine runs the rest as 
 program, Hadamard-rotated int8 activations and per-row int8 weights
 (`runtime/ane/Program.mm`): a step takes the smallest of
 its functions that holds it, one every 128 rows from 512, all reading and
-writing one set of surfaces sized for 2048 rows. The program holds the
+writing one set of surfaces sized for 2048 rows. Apple7/8 start at 128 rows:
+a one-step-only program skips the function at 1920 rows to stay at 15, and
+a calibrated program of both kinds pipelines from 769 rows. An M1 Max's compiler
+also refuses a program whose functions bind more than 255 inputs and outputs in
+all (`AneFfn::kMostProgramSurfaces`), which Muse Glimmer's third input segment
+passes from 21 of 39 units: such a program gives up the halves its commands do
+not run, then the functions whose chunks pad least on the next. The program holds the
 functions of the split's shares alone (`AneFfn::programRows`): of one share,
 one step's to 2048 rows (13); of a share of each kind of command, one step's to
 1,024 rows and the halves' to 1,024 (10), which Apple9's ANE compiler takes
@@ -2157,11 +2176,10 @@ M5 Pros, an M5 Max and an M6 than with the evaluations queued before the
 submission. An evaluation's time, which the breaker judges, starts once its
 enqueue has returned, so the wake stays out of it. The GPU requantizes the
 ANE's weights from the block planes one layer ahead into double-buffered
-IOSurfaces and adds the ANE's partial down projection to its own. Shared
-events order each evaluation between the GPU's packing and that join inside
-the one prefill command (`metal::EventStep`); each signal ends a Metal command
-buffer, so the queue holds 512. MoE targets, the mixers and decode stay on the
-GPU.
+IOSurfaces, and adds the ANE's partial down projection to its own. Shared events order each evaluation between the
+GPU's packing and that join inside the one prefill command
+(`metal::EventStep`); each signal ends a Metal command buffer, so the queue
+holds 512. MoE targets, the mixers and decode stay on the GPU.
 
 A dense FFN whose output passes a post norm before it adds to the residual
 (Muse Glimmer's) splits too (`AneFfn::End::PostNorm`, from the layout's
@@ -2179,8 +2197,14 @@ blocks, a run of at most 8 a simdgroup (`AneFfn::rotateThreads`): 8
 simdgroups for every multiple of 1,024 up to 8,192, as before, and 13 for
 Muse Glimmer's 6,656.
 
-A command of 1,024 rows or more runs as two steps, its rows' halves
-(`AneFfn::firstStepRows`, each at least one step's least 512 rows), so that the Neural
+Apple7/8 use the same two-step pipeline as later families. A calibrated
+Apple7/8 split starts pipelining at 769 rows, and a given share starts at
+256 rows or its requested minimum, whichever is higher. Its first step can
+end at a function boundary to avoid padding more ANE rows. Each step fits
+within half the prefill arena.
+
+On Apple9 and later a command of 1,024 rows or more runs as two steps,
+its rows' halves (`AneFfn::firstStepRows`), so that the Neural
 Engine runs one step's FFN while the GPU runs the other step's mixer: a step's
 mixer needs only the K/V and the state of the rows before it, which the step
 before wrote at the same layer. Each kind of command, one step or two, takes a
@@ -2385,7 +2409,7 @@ program of its own (half a minute on an M6).
 
 The start then builds the split that serves and checks every function of its
 program against the GPU alone (`AneFfn::verify`): at the function's own rows
-over two layers, which stage the ANE's weights through both sets, with the
+in each slot over two layers, which stage the ANE's weights twice, with the
 ANE's output filled with NaN first so that rows it leaves unwritten show,
 against the leading rows of a full chunk on the GPU alone, which computes every
 row alike whatever the chunk's rows. The outputs must be finite and differ from
@@ -2401,6 +2425,13 @@ stands on its own: two steps are asked whatever one step's fit chose, and
 where one step splits no chunk below two steps' 1,024 rows they serve alone
 from 1,024 where they gain (the record keeps the units that name the program,
 one step's, or two steps' where one step's fit chose none, and no least rows).
+On Apple7/8, if calibration finds a one-step share and preparation of the
+combined split throws `ane::Refused`, it tries smaller two-step shares down to
+the one-step share, skipping any with less than a 5% predicted gain over the
+GPU alone. When no smaller share qualifies, it tries one step alone.
+`ane::Refused` covers compilation, loading, execution and FFN verification
+failures. On a 14-core M1 Pro running Qwen3.8-27B UD-Q4_K_M, the program at
+0.97 in two steps beside 0.74 in one step was refused and 0.94 prepared.
 Where neither kind gains the GPU alone serves, and nothing is remembered: the
 next start calibrates again. Six calibrations of
 Qwen3.8-27B MLX 4-bit on an M5 Max timed each function's split layer
@@ -4125,6 +4156,20 @@ differ slightly. The scheduler refreshes the model's limits between commands.
 When the [Neural Engine split](#neural-engine-prefill) pauses or stops, it
 uses the GPU cost estimate and a 512-row floor, as with `--disable-ane`.
 When the split resumes, its calibrated minimum and cost estimate apply again.
+On Apple GPU family 7/8 (M1/M2) the floor is `--contended-prefill-rows`
+instead, 256 rows by default, whose longest decode gap it about halves against
+512 for most of 512's prefill rate. There an uncontended command that is not a
+group stays within the isolated prefill bound (`--prefill-mode`,
+`--prefill-bound-ms`, `--prefill-bound-scope`, `scheduler.prefill_bound_ms`):
+the rows the last measured command's time a row fits in 2 s per Metal command
+buffer, a buffer per attention layer, or in 2 s for the whole command, so that
+macOS does not abort an M1 or M2 prefill buffer for holding the GPU while the
+display needs it (`ImpactingInteractivity`); after such an abort the server
+restarts the engine with whole-command scope, then halves the bound down to
+500 ms. On Apple7/8 the bound keeps whole multiples of 128 rows, and a
+leader's last command ends on a multiple of 128 where at most 32 rows would
+run past it, the rest in a command of their own, since their projections run
+128-row tiles and the Neural Engine split 128-row functions.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
 a unit and the decode command after it, whose predicted time

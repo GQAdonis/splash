@@ -53,6 +53,8 @@ public:
 
   [[nodiscard]] explicit operator bool() const noexcept;
   [[nodiscard]] uint64_t sizeBytes() const noexcept;
+  // This view's byte offset into its base allocation, including Private storage.
+  [[nodiscard]] uint64_t offsetBytes() const noexcept;
   // The base allocation's MTLResource.allocatedSize, as memoryStats() counts
   // it; views of one allocation all report it.
   [[nodiscard]] uint64_t allocatedBytes() const noexcept;
@@ -68,6 +70,9 @@ public:
   // Allocation identity and exact view range, including Private storage.
   // This compares metadata only; it never maps or reads device contents.
   [[nodiscard]] bool sameView(const MetalBuffer &other) const noexcept;
+  // Bytes [offsetBytes, offsetBytes + lengthBytes) of this view, as
+  // MetalBackend::view makes them of its backend's buffers.
+  [[nodiscard]] MetalBuffer view(uint64_t offsetBytes, uint64_t lengthBytes) const;
   // Whether the first `bytes` bytes of this view and of `other` (its first
   // `otherBytes`) hold a byte in common: views of one allocation whose ranges
   // intersect, at whatever offsets. Metadata only, as sameView.
@@ -279,7 +284,10 @@ enum class HostStepGpu : uint8_t {
 // command may have completed by then, so `then` must not throw: one that does
 // marks the backend unhealthy.
 struct EventStep {
-  enum class Kind : uint8_t { Signal, Wait, Host };
+  // Break ends the Metal command buffer without an event, so that macOS can
+  // schedule other work between a long command's parts: it takes no event
+  // and no value.
+  enum class Kind : uint8_t { Signal, Wait, Host, Break };
 
   size_t before = 0;
   SharedEvent event;

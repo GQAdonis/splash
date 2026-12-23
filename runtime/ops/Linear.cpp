@@ -18,6 +18,10 @@
 namespace splash::ops {
 namespace {
 
+// The rows of Apple7/8's MMA prefill tile (LinearGguf.cpp), whose chunks split
+// K by the grid of these tiles (ProjectionCalibration::prefillSplits).
+constexpr uint32_t kMmaPrefillTileRows = 64;
+
 // Matrices of whole 64-row tiles (GGUF_TILE_COLUMNS) of whole 64-input spans,
 // whose K is a multiple of a 64-input span (or of its format's superblock), and
 // up to a prefill chunk's rows. A gate/up pair runs as one plan on the decode
@@ -42,7 +46,8 @@ void requireLeadingInputs(const LinearPlan &plan, const Projection &p) {
   if (!p.planeInputs()) return;
   const LinearWorkload w = plan.workload();
   const LinearTile tile = plan.configuration().tile;
-  if (w.epilogue != LinearEpilogue::Residual || (tile != LinearTile::GgufPrefill && tile != LinearTile::GgufPrefillInt8) ||
+  if (w.epilogue != LinearEpilogue::Residual ||
+      ((tile != LinearTile::GgufPrefill || plan.configuration().splits != 1) && tile != LinearTile::GgufPrefillInt8) ||
       p.rotation)
     throw std::invalid_argument("a view of leading inputs runs only the quantized prefill residual tiles");
 }
@@ -173,27 +178,34 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
 
 // Table16 holds its sums per table tile (metal/abi/Gguf.h).
 uint64_t tableSumsBytes(LinearInput layout, uint32_t width, uint64_t rows) noexcept {
-  return layout == LinearInput::Table16 ? tableTiles(static_cast<uint32_t>(rows)) * table16_sums_per_tile(width) *
-                                              sizeof(float)
-                                        : 0;
+  return isTable16(layout) ? tableTiles(static_cast<uint32_t>(rows)) * table16_sums_per_tile(width) * sizeof(float)
+                           : 0;
 }
 
 void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint32_t width, uint32_t rows) {
   if (layout == LinearInput::Plain || !rows || width % 64)
     throw std::invalid_argument("invalid linear table geometry");
-  requireBytes(scratch.input, tableBytes(width, uint64_t{tableTiles(rows)} * GGUF_TABLE16_ROWS), "linear table");
+  requireBytes(scratch.input, tableBytes(width, uint64_t{tableTiles(rows)} * GGUF_TABLE16_ROWS, layout),
+               "linear table");
   requireBytes(scratch.sums, tableSumsBytes(layout, width, rows), "linear table sums");
 }
 
 const char *tableSuffix(LinearInput layout) noexcept {
-  return layout == LinearInput::Table16 ? "_table16" : "";
+  return layout == LinearInput::Table16F ? "_table16f" : layout == LinearInput::Table16 ? "_table16" : "";
 }
 
-LinearInput LinearPlan::input() const noexcept {
-  if (rotated_) return LinearInput::Plain;
-  return config_.tile == LinearTile::GgufRegister ? LinearInput::Table16 : LinearInput::Plain;
+LinearInput LinearPlan::input() const noexcept { return rotated_ ? LinearInput::Plain : table(); }
+LinearInput LinearPlan::table() const noexcept {
+  if (passes_ || config_.tile != LinearTile::GgufRegister) return LinearInput::Plain;
+  return config_.fp32Table ? LinearInput::Table16F : LinearInput::Table16;
 }
 uint64_t LinearPlan::gateScratchBytes() const noexcept {
+  // Each pass's gate rows lie at its first row.
+  if (passes_) {
+    const LinearPlan &first = passes_->front();
+    const uint64_t rest = passes_->back().gateScratchBytes();
+    return rest ? uint64_t{first.workload_.rows} * workload_.matrix.outputSize * 2 + rest : first.gateScratchBytes();
+  }
   // Gate/up runs as a gate pass into the gate scratch and an up-with-gate
   // pass, but in one pass (LinearConfig::oneGateUpPass).
   const bool needed = workload_.epilogue == LinearEpilogue::UpWithGate ||
@@ -211,6 +223,21 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
   requireConfiguration();
 }
 
+LinearPlan::LinearPlan(LinearPlan first, LinearPlan rest)
+    : workload_{first.workload_.matrix, first.workload_.rows + rest.workload_.rows, first.workload_.epilogue},
+      config_(first.config_), destination_(first.destination_), rotated_(first.rotated_) {
+  if (first.storageRows() != first.workload_.rows || rest.workload_.matrix != workload_.matrix ||
+      rest.workload_.epilogue != workload_.epilogue || rest.destination_ != destination_ ||
+      rest.rotated_ != rotated_ || rest.passes_ || first.passes_ || rest.trellis_ || first.trellis_)
+    throw std::invalid_argument("a plan's passes take rows of one workload, the first's stored alone");
+  validate(workload_);
+  passes_ = std::make_shared<const std::vector<LinearPlan>>(std::vector{std::move(first), std::move(rest)});
+}
+
+std::span<const LinearPlan> LinearPlan::passes() const noexcept {
+  return passes_ ? std::span<const LinearPlan>(*passes_) : std::span<const LinearPlan>{};
+}
+
 LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination, uint32_t block)
     : workload_(w), config_(config), destination_(destination), rotated_(true), trellis_(true), block_(block) {
   validate(w);
@@ -220,6 +247,7 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
 }
 
 LinearPlan LinearPlan::sums() const {
+  if (passes_) return LinearPlan(passes_->front().sums(), passes_->back().sums());
   const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
   LinearPlan plan(w, config_, FloatOutput::Float32);
   plan.rotated_ = rotated_;
@@ -231,11 +259,41 @@ Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations
     : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step),
       taken_(std::move(taken)) {}
 
+LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFormats &unit,
+                            std::span<const UnitFormats> pairTensors, FloatOutput destination, bool rotated,
+                            const Projection *p, const Projection *gate) const {
+  validate(w);
+  const LinearWorkload selected = selectedWorkload(w, planOutputs);
+  validate(selected);
+  if (const uint32_t first = decodePassRows(calibration_, step_, w, unit, p, gate))
+    return LinearPlan(
+        planUnit({w.matrix, first, w.epilogue}, planOutputs, unit, pairTensors, destination, rotated, p, gate),
+        planUnit({w.matrix, w.rows - first, w.epilogue}, planOutputs, unit, pairTensors, destination, rotated, p,
+                 gate));
+  LinearConfig selection = selectProjection(calibration_, int8Activations_, step_, selected, unit, pairTensors);
+  // A view of leading inputs (the ANE FFN split's down) runs on the prefill tiles alone (requireLeadingInputs),
+  // unsplit: Apple7/8's split MMA prefill has no leading-input kernel, and their MMA tiles hold its rows alone.
+  if (p && p->planeInputs() && selection.tile != LinearTile::GgufPrefillInt8) {
+    selection = {.tile = LinearTile::GgufPrefill};
+    selection.mmaPrefill = mma();
+  }
+  // A head's rows planned as a draft subset's columns (Projection::plannedAs, one tensor; projections side by side
+  // are planned as their tensors' own) run Apple7/8's MMA prefill unsplit: the subset's narrower grid may take more
+  // splits than the whole head's, whose scratch holds its views' plans.
+  if (planOutputs && p && p->blocks().segments.size() == 1 && selection.mmaPrefill && selection.splits > 1)
+    selection.splits = 1;
+  LinearPlan result(w, selection, destination);
+  result.rotated_ = rotated;
+  return result;
+}
+
 uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   // The None and Residual plans share a tile; a gate/up pair of one format
   // counts both tensors' columns in one pass and may stage where they do not.
-  // Past the decode tiles a pair runs as its tensors' own plans, and so does
-  // a pair with a LoRA update (addSwiGlu):
+  // Where Apple7/8 decode splits into two passes (33-56 rows), a two-format
+  // gate/up pair also runs its 1-2-row tail on an 8-row register tile (40 rows
+  // at 33-34). Past the decode tiles a pair runs as its tensors' own plans, and
+  // so does a pair with a LoRA update (addSwiGlu):
   // its up plan, whose tile may stage where the pair's does not.
   if (shape.trellis)
     return trellisStorageRows(rows, trellisProjection(calibration_, {{shape.outputSize, shape.inputSize}, rows,
@@ -252,13 +310,18 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
         (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues))
       continue;
     const LinearWorkload w{{shape.outputSize, shape.inputSize}, rows, epilogue};
-    validate(w);
-    unit.oneFormat = epilogue == LinearEpilogue::GateUp;
-    const LinearWorkload selected = selectedWorkload(w, shape.planOutputs);
     for (const bool fused : {false, true}) {
       unit.fused = fused;
-      storage = std::max(
-          storage, LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
+      unit.oneFormat = epilogue == LinearEpilogue::GateUp;
+      storage = std::max(storage, planUnit(w, shape.planOutputs, unit, {}, FloatOutput::BFloat16, shape.rotated,
+                                           nullptr, nullptr)
+                                      .storageRows());
+      if (epilogue == LinearEpilogue::GateUp && decodePassRows(calibration_, step_, w, unit)) {
+        unit.oneFormat = false;
+        storage = std::max(storage, planUnit(w, shape.planOutputs, unit, {}, FloatOutput::BFloat16, shape.rotated,
+                                             nullptr, nullptr)
+                                        .storageRows());
+      }
     }
   }
   return storage;
@@ -300,8 +363,7 @@ PreparedInput Linear::addHead(metal::CommandGraph &graph, const metal::MetalBack
 }
 
 LinearPlan Linear::plan(LinearWorkload workload) const {
-  validate(workload);
-  return LinearPlan(workload, selectProjection(calibration_, int8Activations_, step_, workload, {}));
+  return planUnit(workload, 0, {}, {}, FloatOutput::BFloat16, false, nullptr, nullptr);
 }
 LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, FloatOutput destination) {
   return LinearPlan(workload, config, destination);
@@ -310,27 +372,29 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Proj
   return LinearPlan(workload, config, p.destination, p.rotation.block);
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
-  validate(w);
-  if (p.isTrellis())
+  if (p.isTrellis()) {
+    validate(w);
     return LinearPlan(w, trellisProjection(calibration_, w, p.shape().weightBits16), p.destination, p.rotation.block);
-  const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
-  validate(selected);
+  }
   const std::array<const Projection *, 2> projections{&p, gate};
   // A gate/up pair's 16-row tile follows its tensors' own formats.
   std::array<UnitFormats, 2> tensors{};
   const bool pair = w.epilogue == LinearEpilogue::GateUp && gate;
   if (pair) tensors = {unitFormats(std::span(&projections[0], 1)), unitFormats(std::span(&projections[1], 1))};
-  LinearConfig selection =
-      selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections),
-                       pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
-  // A view of leading inputs runs on the prefill tiles alone (requireLeadingInputs).
-  if (p.planeInputs() && selection.tile != LinearTile::GgufPrefillInt8) selection = {.tile = LinearTile::GgufPrefill};
-  LinearPlan plan(w, selection, p.destination);
-  plan.rotated_ = static_cast<bool>(p.rotation);
-  if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
-    Int8PathsTaken::mark(taken_->prefillTile);
-  else if (taken_ && config.decodeInt8)
-    Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
+  LinearPlan plan = planUnit(w, p.planOutputs(), unitFormats(projections),
+                            pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{},
+                            p.destination, static_cast<bool>(p.rotation), &p, gate);
+  if (taken_) {
+    std::span<const LinearPlan> passes = plan.passes();
+    if (passes.empty()) passes = {&plan, 1};
+    for (const LinearPlan &pass : passes) {
+      const LinearConfig &config = pass.configuration();
+      if (config.tile == LinearTile::GgufPrefillInt8)
+        Int8PathsTaken::mark(taken_->prefillTile);
+      else if (config.decodeInt8)
+        Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
+    }
+  }
   return plan;
 }
 
@@ -341,9 +405,23 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
   if (rows > chunkRows) throw std::invalid_argument("a plan of a chunk's rows takes rows of its chunk");
   const LinearPlan chunk = plan({w.matrix, chunkRows, epilogue}, p, gate);
   if (chunk.trellis_) return LinearPlan(w, chunk.configuration(), chunk.destination(), chunk.block_);
-  LinearPlan part(w, chunk.configuration(), chunk.destination());
-  part.rotated_ = chunk.rotated_;
-  return part;
+  const auto sub = [](const LinearPlan &parent, uint32_t subRows) {
+    LinearWorkload sw = parent.workload();
+    sw.rows = subRows;
+    // Apple7/8's 24-row tile holds 17 to 24 rows; fewer of its chunk's rows
+    // run the staged tile of their own height.
+    LinearConfig config = parent.configuration();
+    if (subRows <= 16) config.twentyFourRows = false;
+    LinearPlan part(sw, config, parent.destination());
+    part.rotated_ = parent.rotated_;
+    return part;
+  };
+  if (const std::span<const LinearPlan> passes = chunk.passes(); !passes.empty()) {
+    const LinearPlan &first = passes.front();
+    if (rows <= first.workload().rows) return sub(first, rows);
+    return LinearPlan(first, sub(passes.back(), rows - first.workload().rows));
+  }
+  return sub(chunk, rows);
 }
 
 LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) const {
@@ -373,9 +451,9 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   // plan among them (storageRows), and past them with the rows of the int8
   // decode tiles, which keep the configuration of the staged tile's most rows
   // (decodeConfigurations), so that the most rows' plans hold any fewer's;
-  // the prefill tiles never split (LinearGguf.cpp). The matrix tile's splits
-  // change with its row groups (matrixSplits), so each count of them is bound
-  // by the most rows it holds.
+  // the prefill tiles split only on Apple7/8, below (LinearGguf.cpp). The
+  // matrix tile's splits change with its row groups (matrixSplits), so each
+  // count of them is bound by the most rows it holds.
   const LinearMatrix matrix{shape.outputSize, shape.inputSize};
   const auto decodePlans = [&](uint32_t count) {
     for (const auto epilogue :
@@ -412,6 +490,23 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
     const LinearWorkload most{matrix, rows, LinearEpilogue::None};
     bound.include(LinearPlan(most, selectProjection(calibration_, int8Activations_, step_,
                                                     selectedWorkload(most, shape.planOutputs), unitFormats(shape)))
+                      .scratchSize());
+  }
+  bound.include(prefillSplitScratchSize(shape, rows));
+  return bound;
+}
+
+LinearScratchSize Linear::prefillSplitScratchSize(ProjectionShape shape, uint32_t rows) const {
+  if (!rows || rows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("invalid linear scratch rows");
+  LinearScratchSize bound;
+  if (calibration_.projection.prefillSplits.empty()) return bound;
+  // The split is the grid's of the plan's 64-row tiles: every count of them
+  // up to `rows` rows may take its own.
+  const LinearMatrix matrix{shape.outputSize, shape.inputSize};
+  for (uint32_t tiled = kMmaPrefillTileRows; tiled < rows + kMmaPrefillTileRows; tiled += kMmaPrefillTileRows) {
+    const LinearWorkload chunk{matrix, std::min(tiled, rows), LinearEpilogue::None};
+    const LinearWorkload selected = selectedWorkload(chunk, shape.planOutputs);
+    bound.include(LinearPlan(chunk, selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(shape)))
                       .scratchSize());
   }
   return bound;
@@ -455,6 +550,27 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireBytes(b.scratch.counters, scratch.counters, "projection counters");
   // An oQh plan's rotated rows are of their own size (trellisRotatedBytes, checked where they are written).
   if (p.rotation && !selected.trellis_) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
+  // Each pass runs on views of its rows, from its first, and takes what the
+  // scratch holds after the pass before it. add() adds an update once, after
+  // every pass.
+  uint64_t first = 0;
+  for (const LinearPlan &pass : selected.passes()) {
+    const uint64_t stored = pass.storageRows();
+    const auto view = [&](const metal::MetalBuffer &buffer, uint64_t rowBytes) {
+      return buffer ? buffer.view(first * rowBytes, stored * rowBytes) : metal::MetalBuffer{};
+    };
+    b.prepared = addPlan(graph,
+                     {.input = view(b.input, uint64_t{k} * 2),
+                      .output = view(b.output, uint64_t{n} * elementBytes(selected.destination())),
+                      .residual = w.epilogue == LinearEpilogue::Residual ? view(b.residual, uint64_t{n} * 2)
+                                                                         : metal::MetalBuffer{},
+                      .gateScratch = pass.gateScratchBytes() ? view(b.gateScratch, uint64_t{n} * 2) : metal::MetalBuffer{},
+                      .scratch = b.scratch,
+                      .prepared = b.prepared},
+                     p, pass, gate);
+    first += pass.workload().rows;
+  }
+  if (!selected.passes().empty()) return b.prepared;
   addGguf(graph, b, p, selected, gate);
   // A rotated projection's plan prepares its table, if any, from the rotated
   // rows, which no other plan reads. The int8 prefill tile leaves its codes

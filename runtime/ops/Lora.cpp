@@ -66,9 +66,11 @@ void addUpdate(metal::CommandGraph &graph, const Linear &linear, const LinearBuf
   if (epilogue != LinearEpilogue::None)
     requireBytes(aux, values * sizeof(uint16_t), epilogue == LinearEpilogue::Residual ? "LoRA residual" : "LoRA gate");
   addDown(graph, linear, buffers.input, rows, update, t, decode);
-  const std::string kernel = kernelInstance(epilogue == LinearEpilogue::None       ? "lora_tile_a"
-                                            : epilogue == LinearEpilogue::Residual ? "lora_tile_r"
-                                                                                   : "lora_tile_g",
+  // Apple7/8 run the tile on simdgroup matrices (lora_mma.metal).
+  const std::string kernel = kernelInstance(std::string(linear.calibration().simdgroupMma ? "lora_tile_mma" : "lora_tile") +
+                                                (epilogue == LinearEpilogue::None       ? "_a"
+                                                 : epilogue == LinearEpilogue::Residual ? "_r"
+                                                                                        : "_g"),
                                             destination);
   // Every segment's rows take the epilogue, a segment without a correction its sums alone: up to three consecutive
   // segments a dispatch, each correction's B in its slot, a slot without one binding another buffer no tile reads.

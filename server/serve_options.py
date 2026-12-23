@@ -10,9 +10,12 @@ import copy
 import math
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 
 from . import images, origins, request_fields, unix_socket
@@ -25,6 +28,11 @@ from .protocol import (
     SUPERVISION,
 )
 
+# serve-native's contended prefill floor is a power of two in
+# [64, ExecutionLimits::prefillTokenBudget]; mirrored so a bad value fails
+# before the model loads.
+MIN_CONTENDED_PREFILL_ROWS = 64
+MAX_CONTENDED_PREFILL_ROWS = 2048
 # The most context --max-context takes: the most any family serves
 # (QwenTargetDimensions::maximumContextTokens(), its native window or YaRN's,
 # as the engine's families command reports it; dev/tests/install/
@@ -311,6 +319,34 @@ def parse_request_timeout(value):
     return seconds
 
 
+# The longest bounded prefill GPU command buffer (runtime/engine/Scheduler.hpp).
+PREFILL_BOUND_DEFAULT_MS = 2000
+PREFILL_BOUND_MAX_MS = 600_000
+
+
+def parse_prefill_bound(value):
+    """Milliseconds from 1 to PREFILL_BOUND_MAX_MS."""
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        result = 0
+    if not 1 <= result <= PREFILL_BOUND_MAX_MS:
+        raise argparse.ArgumentTypeError(
+            f"must be milliseconds from 1 to {PREFILL_BOUND_MAX_MS}"
+        )
+    return result
+
+
+PREFILL_BOUND_SCOPES = ("buffer", "command")
+
+
+def parse_prefill_bound_scope(value):
+    """buffer or command."""
+    if value not in PREFILL_BOUND_SCOPES:
+        raise argparse.ArgumentTypeError("must be buffer or command")
+    return value
+
+
 # What a stop lets the requests the engine runs finish in by default, and at
 # most. Five seconds give a stream 400 to 500 more tokens at four lanes'
 # 80-100 tokens a second (Qwen3.6-35B-A3B on a 48 GB M5 Pro), about 1,000
@@ -399,6 +435,42 @@ def parse_decode_share(value):
     if not math.isfinite(share) or share < 0:
         raise argparse.ArgumentTypeError("must be a nonnegative number such as 0.5")
     return share
+
+
+def parse_contended_prefill_rows(value):
+    try:
+        rows = int(value)
+    except ValueError:
+        rows = 0
+    is_in_range = MIN_CONTENDED_PREFILL_ROWS <= rows <= MAX_CONTENDED_PREFILL_ROWS
+    if not is_in_range or rows & (rows - 1):
+        raise argparse.ArgumentTypeError(
+            "must be a power of two in "
+            f"[{MIN_CONTENDED_PREFILL_ROWS}, {MAX_CONTENDED_PREFILL_ROWS}]"
+        )
+    return rows
+
+
+def parse_ane_ffn_share(value):
+    try:
+        share = float(value)
+    except ValueError:
+        share = math.nan
+    if not 0 <= share < 1:
+        raise argparse.ArgumentTypeError("must be a share in [0, 1) such as 0.35")
+    return share
+
+
+def parse_ane_ffn_minimum_rows(value):
+    try:
+        rows = int(value)
+    except ValueError:
+        rows = 0
+    if rows <= 0:
+        raise argparse.ArgumentTypeError(
+            "must be a positive number of rows such as 512"
+        )
+    return rows
 
 
 # The G --decode-gap takes unless set, in milliseconds: the engine's own
@@ -593,6 +665,22 @@ def _spelled(text):
     return lambda _value: text
 
 
+@cache
+def apple7_or_8():
+    """The M1 and M2 SoCs, for options parsed before the Metal engine starts."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        chip = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return re.match(r"Apple M[12](?:\s|$)", chip) is not None
+
+
 @dataclass(frozen=True)
 class ServeOption:
     """An option of both commands, how the launcher passes it on, and how
@@ -621,6 +709,10 @@ class ServeOption:
     # a thinking budget caps its reasoning, ChatFormat.takes_thinking_budget).
     # None: every model.
     needs: str | None = None
+    apple7_or_8_only: bool = False
+
+    def available(self):
+        return not self.apple7_or_8_only or apple7_or_8()
 
     @property
     def dest(self):
@@ -1171,6 +1263,62 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--decode-share"),
     ),
     ServeOption(
+        "--contended-prefill-rows",
+        "requests",
+        dict(
+            type=parse_contended_prefill_rows,
+            default=None,
+            metavar="N",
+            help="smallest prefill command, in rows, while other requests "
+            "decode; a power of two in "
+            f"[{MIN_CONTENDED_PREFILL_ROWS}, {MAX_CONTENDED_PREFILL_ROWS}] "
+            "(default: 256)",
+        ),
+        engine=EngineArgument("--contended-prefill-rows"),
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
+        "--prefill-mode",
+        "requests",
+        dict(
+            choices=("bounded", "full"),
+            default="bounded",
+            help="bounded (default) keeps each prefill GPU command buffer, one "
+            "per layer, within a few seconds so macOS does not abort "
+            "long-context prefill; full sends whole 2048-token chunks",
+        ),
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
+        "--prefill-bound-ms",
+        "requests",
+        dict(
+            type=parse_prefill_bound,
+            default=None,
+            metavar="MILLISECONDS",
+            help="longest bounded prefill GPU command buffer in milliseconds (default: "
+            f"SPLASH_PREFILL_BOUND_MS or {PREFILL_BOUND_DEFAULT_MS}); halved after "
+            "each macOS display-stall abort once the bound holds whole commands",
+        ),
+        environment="SPLASH_PREFILL_BOUND_MS",
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
+        "--prefill-bound-scope",
+        "requests",
+        dict(
+            type=parse_prefill_bound_scope,
+            default=None,
+            metavar="buffer|command",
+            help="what the prefill bound holds: each GPU command buffer "
+            "(default: SPLASH_PREFILL_BOUND_SCOPE or buffer) or each whole "
+            "command, which some Macs need at long context; the first macOS "
+            "display-stall abort switches to command",
+        ),
+        environment="SPLASH_PREFILL_BOUND_SCOPE",
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
         "--decode-gap",
         "requests",
         dict(
@@ -1230,6 +1378,33 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--ane-calibration", text=_spelled("again")),
         needs="dense_ffn",
+    ),
+    ServeOption(
+        "--ane-ffn-share",
+        "requests",
+        dict(
+            type=parse_ane_ffn_share,
+            default=None,
+            metavar="SHARE",
+            help="the Neural Engine's share of a dense model's prefill FFN, "
+            "instead of the one calibration finds; 0 prefills on the GPU alone, "
+            "as --disable-ane does whatever this says)",
+        ),
+        needs="dense_ffn",
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
+        "--ane-ffn-minimum-rows",
+        "requests",
+        dict(
+            type=parse_ane_ffn_minimum_rows,
+            default=None,
+            metavar="ROWS",
+            help="the least rows of a prefill chunk that splits at "
+            "--ane-ffn-share (default: 256)",
+        ),
+        needs="dense_ffn",
+        apple7_or_8_only=True,
     ),
     ServeOption(
         "--activations",
@@ -1314,6 +1489,9 @@ def add_serve_arguments(parser, groups=None):
     if groups is None:
         groups = option_groups(parser)
     for option in SERVE_OPTIONS:
+        if not option.available():
+            parser.set_defaults(**{option.dest: option.options.get("default")})
+            continue
         groups[option.group].add_argument(
             option.flag, **{**option.options, "default": copy.copy(option.default())}
         )
@@ -1340,6 +1518,8 @@ def check_serve_arguments(parser, args):
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if args.ane_ffn_minimum_rows is not None and args.ane_ffn_share is None:
+        parser.error("--ane-ffn-minimum-rows needs --ane-ffn-share")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
@@ -1358,7 +1538,7 @@ def serve_argv(args):
     argv = []
     for option in SERVE_OPTIONS:
         value = getattr(args, option.dest)
-        if option.secret or value == option.default():
+        if not option.available() or option.secret or value == option.default():
             continue
         if option.options.get("action") == "store_true":
             argv.append(option.flag)

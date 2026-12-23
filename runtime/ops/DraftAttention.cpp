@@ -23,10 +23,11 @@ constexpr uint32_t kRows = SPLASH_DRAFT_QUERY_ROWS;
 constexpr uint32_t kRopeRows = SPLASH_TARGET_VERIFY_ROWS;
 constexpr uint32_t kWindow = SPLASH_DRAFT_SLIDING_WINDOW;
 constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
+// The register tile's (DraftAttentionTile::K64).
+constexpr uint64_t kSgfThreads = 128;
 constexpr uint32_t kWindowThreads = SPLASH_DRAFT_CONTEXT_SIMDGROUPS * 32;
 // Each split leaves a partial of its attention rows x (head dimensions + max
 // + sum) fp32 values behind the grouped queries.
-constexpr uint32_t kMostSplits = SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
 constexpr uint64_t kPartialBytes = uint64_t{SPLASH_DRAFT_ATTENTION_ROWS} *
                                    (SPLASH_DRAFT_HEAD_DIMENSION + 2) * sizeof(float);
 
@@ -150,6 +151,16 @@ std::string normKernelName(std::string_view name, DraftAttentionShape shape, con
 
 } // namespace
 
+std::string DraftAttentionPlan::splitPipeline() const {
+  // The split kernel, in one place: the shape's head pair and causality
+  // (metal/abi/DraftAttention.h, SPLASH_DRAFT_HEAD_PAIRS) and, for the
+  // Apple7/8 tile, the _k64 instance upstream's name does not have.
+  std::string name = kernelName("draft_attention_bf16_split", shape_);
+  if (shape_.causal) name += "_causal";
+  if (tile_ == DraftAttentionTile::K64) name += "_k64";
+  return name;
+}
+
 DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
   const uint64_t rows = uint64_t{lanes_} * kRows;
   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
@@ -159,12 +170,13 @@ DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
 }
 
-DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits) {
+DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits,
+                                       DraftAttentionTile tile) {
   requireLanes(lanes);
   requireCompiledShape(shape);
-  if (!splits || splits > kMostSplits)
+  if (!splits || splits > maximumSplits(tile))
     throw std::invalid_argument("a draft attention plan splits a ring into 1 to its tiles");
-  return {shape, lanes, splits};
+  return {shape, lanes, splits, tile};
 }
 
 void DraftAttention::addConvolution(metal::CommandGraph &graph,
@@ -240,8 +252,9 @@ void DraftAttention::addDecode(metal::CommandGraph &graph, DraftDecodeAttentionB
   requireRings(buffers.rings, lanes, shape);
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
-  graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""),
-            {buffers.groupedQueries, buffers.queryKeys, buffers.queryValues, lengths}, {groups, lanes, plan.splits()});
+  const uint64_t threads = plan.tile() == DraftAttentionTile::K64 ? kSgfThreads : kThreads;
+  graph.add(plan.splitPipeline(), {buffers.groupedQueries, buffers.queryKeys, buffers.queryValues, lengths},
+            {groups, lanes, plan.splits()}, {threads, 1, 1});
   graph.addresses(buffers.rings);
   graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries, lengths}, {groups, lanes, 1});
 }

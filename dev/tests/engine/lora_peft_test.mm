@@ -387,7 +387,10 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
   out.intact = scratch.intact() && input.intact() && output.intact() && res.intact() && gateScratch.intact() &&
                intermediate.intact();
   for (const auto &d : graph.dispatches()) {
-    out.pipelines.push_back(d.pipelineName);
+    // Apple7/8's kernels (lora_tile_mma_*) stand in for lora_tile_*.
+    std::string name = d.pipelineName;
+    if (name.starts_with("lora_tile_mma_")) name.erase(sizeof("lora_tile_") - 1, sizeof("mma_") - 1);
+    out.pipelines.push_back(std::move(name));
     const auto g = d.threadgroups, t = d.threadsPerThreadgroup;
     out.grids.push_back({g.x, g.y, g.z, t.x, t.y, t.z});
     out.constants.push_back(d.constants);

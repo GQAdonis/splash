@@ -87,6 +87,8 @@ static_assert(sizeof(DraftConvBatchParams) == 8,
 // its output is bitwise that of the run-time stride.
 #define SPLASH_DRAFT_ATTENTION_TILE 128u
 #define SPLASH_DRAFT_ATTENTION_MOST_SPLITS (SPLASH_DRAFT_SLIDING_WINDOW / SPLASH_DRAFT_ATTENTION_TILE)
+// With shader validation, 128 keys exceed the Apple7/8 threadgroup limit.
+#define SPLASH_DRAFT_ATTENTION_TILE_K64 64u
 struct DraftAttentionBatchParams {
   uint32_t value_stride;
   uint32_t lanes;

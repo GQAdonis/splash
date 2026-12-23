@@ -221,13 +221,15 @@ public:
   // logits after its prompt and after the token its prompt selected. With
   // `restoredScratch`, of a runtime that ran them once already, gave its step
   // scratch back and took it again, as an idle engine does between requests
-  // (model::StepScratch).
+  // (model::StepScratch). With `verifyRows`, each lane's decode step runs that
+  // many plain rows without drafts (RuntimeInstrumentation::skipDraft).
   std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts,
-                                                          bool restoredScratch = false) {
+                                                          bool restoredScratch = false, uint32_t verifyRows = 0) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
     model::Runtime executor(context);
+    if (verifyRows) model::RuntimeInstrumentation::skipDraft(executor, verifyRows);
     if (restoredScratch) {
-      static_cast<void>(runLanes(executor, prompts));
+      static_cast<void>(runLanes(executor, prompts, verifyRows));
       model::WeightMemory *scratch = executor.stepScratch();
       require(scratch && !scratch->released(), "the runtime names no step scratch to give back");
       const uint64_t held = backend_.memoryStats().allocatedBytes;
@@ -238,11 +240,12 @@ public:
               "the step scratch did not come back in one part");
       require(backend_.memoryStats().allocatedBytes == held, "the step scratch came back at another size");
     }
-    return runLanes(executor, prompts);
+    return runLanes(executor, prompts, verifyRows);
   }
 
   std::vector<std::array<std::vector<float>, 2>> runLanes(model::Runtime &executor,
-                                                          const std::vector<std::vector<uint32_t>> &prompts) {
+                                                          const std::vector<std::vector<uint32_t>> &prompts,
+                                                          uint32_t verifyRows = 0) {
     const auto lanes = static_cast<uint32_t>(prompts.size());
     std::vector<std::vector<uint32_t>> tables(lanes);
     BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
@@ -251,7 +254,7 @@ public:
       EngineRequest request;
       request.id = ++id_;
       request.prompt = prompts[lane];
-      request.maxNewTokens = 2;
+      request.maxNewTokens = verifyRows ? verifyRows + 1 : 2;
       executor.beginColdRequest(request.modelView(), lane);
       tables[lane].resize(lanePages_);
       std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
@@ -276,7 +279,9 @@ public:
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       require(decoded[lane].failure.empty(), "a lane's decode step failed: " + decoded[lane].failure);
       const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, lane);
-      result[lane][1].assign(logits.begin(), logits.begin() + vocabulary_);
+      if (verifyRows)
+        require(model::RuntimeInstrumentation::lastVerifyRows(executor, lane) == verifyRows, "short verify step");
+      result[lane][1].assign(logits.begin(), logits.begin() + std::max(1u, verifyRows) * vocabulary_);
       result[lane][0].push_back(static_cast<float>(*prefilled[lane].firstToken));
       executor.end(items[lane].requestId);
     }
@@ -863,7 +868,7 @@ int runDraftRows(Loaded &loaded) {
 // serving's cycles teach no cost of history), whose choice follows the
 // chances. Runs repeat only where no cycle changes the step costs, as none
 // does (StepCosts.hpp: the points stay as measured, or recalled).
-int runCycleRows(Loaded &loaded) {
+void runCycleRows(Loaded &loaded, int &failures) {
   const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
   constexpr uint32_t kCycles = 6;
   const std::filesystem::path root = loaded.root.string() + "-cycle-rows";
@@ -889,7 +894,6 @@ int runCycleRows(Loaded &loaded) {
            " tokens expected, " + std::to_string(cycle.choice.cost) + " ms), " + std::to_string(cycle.verified) +
            " verified";
   };
-  int failures = 0;
   for (const bool measured : {false, true})
     for (const bool samples : {false, true}) {
       const SamplingParameters sampling =
@@ -949,7 +953,6 @@ int runCycleRows(Loaded &loaded) {
       failures += !within;
     }
   std::filesystem::remove_all(root);
-  return failures;
 }
 
 // Inkling-2-Mini's step scratch (model/Inkling2LoopSteps.cpp) plans what it
@@ -988,7 +991,7 @@ int runScratchLayout(metal::MetalBackend &backend) {
       geometry.lanes = lanes;
       geometry.kvLayout = layout.kvLayout();
       geometry.stateLayout = layout.gdnStateLayout();
-      const model::QwenTargetScratchBytes planned = model::Inkling2LoopSteps::scratchBytes(geometry, shape, chunks);
+      const auto planned = model::Inkling2LoopSteps::scratchBytes(geometry, shape, chunks);
       model::Inkling2LoopSteps steps(geometry, shape, backend, chunks);
       const model::QwenTargetScratchBytes allocated = steps.allocatedBytes();
       require(allocated.prefill == planned.prefill && allocated.decode == planned.decode,
@@ -1069,75 +1072,83 @@ int runScratchLayout(metal::MetalBackend &backend) {
 // The comparisons within bounds.
 int runComparisons(Loaded &loaded) {
   int failures = runScratchLayout(loaded.backend);
-  const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
-  const std::vector<uint32_t> &ids = loaded.ids;
-  const uint32_t hidden = layout.hiddenSize, applications = layout.layers, tokens = layout.tokens();
-  const std::array<uint32_t, 1> whole{kPromptRows};
-  const model::Inkling2LoopSchedule schedule = layout.schedule();
-  std::optional<Run> wholeRun;
-  // The ids 1 to the applications: the rows passed into each application, the
-  // output of the application before it; the last, the final norm's.
-  require(applications % kCaptured == 0, "the fixture's ids are not whole runs of a draft's");
-  for (uint32_t first = 1; first + kCaptured - 1 <= applications; first += kCaptured) {
-    model::LoadedModel model = loaded.capturing(first);
-    Harness harness(loaded.backend, model);
-    const Run run = harness.run(ids, whole, 1);
-    for (uint32_t slot = 0; slot < kCaptured; ++slot) {
-      const uint32_t id = first + slot, application = id == applications ? id : writer(schedule, id);
-      const double error =
-          relativeError(run, slot, loaded.expected.rows(application, applications, hidden), hidden);
-      const double bound = id == applications ? kFinalNormBound : kOutputBounds[application];
-      const bool within = error <= bound;
-      if (id == applications)
-        std::printf("%sid %2u, the final norm's rows: mean|d|/mean|ref| %.5f (bound %.4f)\n", within ? "" : "FAIL: ",
-                    id, error, bound);
-      else
-        std::printf("%sid %2u, application %2u's output: mean|d|/mean|ref| %.5f (bound %.4f)\n",
-                    within ? "" : "FAIL: ", id, application, error, bound);
-      failures += !within;
+  // The target's runs, the draft's rows and the cycles' rows, skipped together where shader validation cannot
+  // compile their pipelines (splash::test::unlessUnvalidatable): a run stopped by a pipeline leaves its lane
+  // assigned, so no later run of the same target could start.
+  splash::test::unlessUnvalidatable("the target's comparisons, draft rows and cycle rows", [&] {
+    const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
+    const std::vector<uint32_t> &ids = loaded.ids;
+    const uint32_t hidden = layout.hiddenSize, applications = layout.layers, tokens = layout.tokens();
+    const std::array<uint32_t, 1> whole{kPromptRows};
+    const model::Inkling2LoopSchedule schedule = layout.schedule();
+    std::optional<Run> wholeRun;
+    // The ids 1 to the applications: the rows passed into each application, the
+    // output of the application before it; the last, the final norm's.
+    require(applications % kCaptured == 0, "the fixture's ids are not whole runs of a draft's");
+    for (uint32_t first = 1; first + kCaptured - 1 <= applications; first += kCaptured) {
+      model::LoadedModel model = loaded.capturing(first);
+      Harness harness(loaded.backend, model);
+      const Run run = harness.run(ids, whole, 1);
+      for (uint32_t slot = 0; slot < kCaptured; ++slot) {
+        const uint32_t id = first + slot, application = id == applications ? id : writer(schedule, id);
+        const double error =
+            relativeError(run, slot, loaded.expected.rows(application, applications, hidden), hidden);
+        const double bound = id == applications ? kFinalNormBound : kOutputBounds[application];
+        const bool within = error <= bound;
+        if (id == applications)
+          std::printf("%sid %2u, the final norm's rows: mean|d|/mean|ref| %.5f (bound %.4f)\n", within ? "" : "FAIL: ",
+                      id, error, bound);
+        else
+          std::printf("%sid %2u, application %2u's output: mean|d|/mean|ref| %.5f (bound %.4f)\n",
+                      within ? "" : "FAIL: ", id, application, error, bound);
+        failures += !within;
+      }
+      if (first == 1) wholeRun = run;
     }
-    if (first == 1) wholeRun = run;
-  }
-  const std::span<const float> wholeLogits = std::span(wholeRun->logits).first(tokens);
-  const double kl = test::klDivergence(loaded.expected.logits, wholeLogits);
-  std::printf("%slast row's logits: KL %.3g (bound %.3g)\n", kl <= kLogitsBound ? "" : "FAIL: ", kl, kLogitsBound);
-  failures += kl > kLogitsBound;
-  // The prompt in two commands: the second's rows read the convolutions'
-  // state and the K/V the first left.
-  Harness harness(loaded.backend, loaded.model);
-  const std::array<uint32_t, 2> split{kSplitRow, kPromptRows - kSplitRow};
-  const Run two = harness.run(ids, split, 1);
-  const double splitKl = test::klDivergence(wholeLogits, std::span(two.logits).first(tokens));
-  std::printf("%stwo commands against one: KL %.3g (bound %.3g)\n", splitKl <= kLogitsBound ? "" : "FAIL: ", splitKl,
-              kLogitsBound);
-  failures += splitKl > kLogitsBound;
-  // Several lanes at once: a prefill command of four sequences, then a
-  // decode step of the four. Under validation they run, within their
-  // buffers; the uninstrumented run compares them.
-  const std::vector<std::array<std::vector<float>, 2>> lanes = harness.runLanes(lanePrompts(ids));
-  bool finite = true;
-  for (const std::array<std::vector<float>, 2> &lane : lanes)
-    for (const std::vector<float> &logits : lane)
-      for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
-  std::printf("%sfour lanes: a prefill of four sequences and a decode step of the four ran\n", finite ? "" : "FAIL: ");
-  failures += !finite;
-  // The same with streamed experts: the prompt's chunk reads every block's
-  // experts ahead of its next application's, and the lanes' decode step
-  // predicts that block's routes with its selection bias.
-  Harness streamed(loaded.backend, loaded.streamed);
-  const Run streamedRun = streamed.run(ids, whole, 1);
-  const double streamedKl = test::klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
-  std::printf("%sstreamed experts, last row's logits: KL %.3g (bound %.3g)\n",
-              streamedKl <= kLogitsBound ? "" : "FAIL: ", streamedKl, kLogitsBound);
-  failures += streamedKl > kLogitsBound;
-  finite = true;
-  for (const std::array<std::vector<float>, 2> &lane : streamed.runLanes(lanePrompts(ids)))
-    for (const std::vector<float> &logits : lane)
-      for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
-  std::printf("%sstreamed experts, four lanes: a prefill of four sequences and a decode step of the four ran\n",
-              finite ? "" : "FAIL: ");
-  failures += !finite;
-  return failures + runDraftRows(loaded) + runCycleRows(loaded);
+    const std::span<const float> wholeLogits = std::span(wholeRun->logits).first(tokens);
+    const double kl = test::klDivergence(loaded.expected.logits, wholeLogits);
+    std::printf("%slast row's logits: KL %.3g (bound %.3g)\n", kl <= kLogitsBound ? "" : "FAIL: ", kl, kLogitsBound);
+    failures += kl > kLogitsBound;
+    // The prompt in two commands: the second's rows read the convolutions'
+    // state and the K/V the first left.
+    Harness harness(loaded.backend, loaded.model);
+    const std::array<uint32_t, 2> split{kSplitRow, kPromptRows - kSplitRow};
+    const Run two = harness.run(ids, split, 1);
+    const double splitKl = test::klDivergence(wholeLogits, std::span(two.logits).first(tokens));
+    std::printf("%stwo commands against one: KL %.3g (bound %.3g)\n", splitKl <= kLogitsBound ? "" : "FAIL: ", splitKl,
+                kLogitsBound);
+    failures += splitKl > kLogitsBound;
+    // Several lanes at once: a prefill command of four sequences, then a
+    // decode step of the four. Under validation they run, within their
+    // buffers; the uninstrumented run compares them.
+    const std::vector<std::array<std::vector<float>, 2>> lanes = harness.runLanes(lanePrompts(ids));
+    bool finite = true;
+    for (const std::array<std::vector<float>, 2> &lane : lanes)
+      for (const std::vector<float> &logits : lane)
+        for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
+    std::printf("%sfour lanes: a prefill of four sequences and a decode step of the four ran\n", finite ? "" : "FAIL: ");
+    failures += !finite;
+    // The same with streamed experts: the prompt's chunk reads every block's
+    // experts ahead of its next application's, and the lanes' decode step
+    // predicts that block's routes with its selection bias.
+    Harness streamed(loaded.backend, loaded.streamed);
+    const Run streamedRun = streamed.run(ids, whole, 1);
+    const double streamedKl = test::klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
+    std::printf("%sstreamed experts, last row's logits: KL %.3g (bound %.3g)\n",
+                streamedKl <= kLogitsBound ? "" : "FAIL: ", streamedKl, kLogitsBound);
+    failures += streamedKl > kLogitsBound;
+    finite = true;
+    for (const std::array<std::vector<float>, 2> &lane : streamed.runLanes(lanePrompts(ids)))
+      for (const std::vector<float> &logits : lane)
+        for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
+    std::printf("%sstreamed experts, four lanes: a prefill of four sequences and a decode step of the four ran\n",
+                finite ? "" : "FAIL: ");
+    failures += !finite;
+    // Counted as each check ends, so a skip keeps the failures found before it.
+    failures += runDraftRows(loaded);
+    runCycleRows(loaded, failures);
+  });
+  return failures;
 }
 
 // What an uninstrumented run holds: the runs that compute the same bits, and
@@ -1250,11 +1261,120 @@ int runBitwise(Loaded &loaded) {
   return failures;
 }
 
+// Layer 3 slides: its first visit pairs K/V in decode, but later visits gate
+// their inputs separately. The reference has no adapter. Its Q8 matrix copies
+// the selected inputs directly, so merging introduces no quantization error.
+void checkLoraTarget(const char *metallib) {
+  namespace gg = test::gguf;
+  test::TemporaryDirectory dir("inkling2-lora");
+  Fixture f{.root = dir.path()};
+  const auto target = f.root / "target" / "fixture.gguf";
+  std::filesystem::create_directories(target.parent_path());
+  const auto descriptor = f.descriptor(captureIds(1));
+  test::writeSyntheticShard(f.root / "draft" / "model.safetensors",
+                            test::draftTensors(draftReading(f.layout, captureIds(1))));
+  auto tensors = gguf_fixtures::inkling2Tensors(f.layout, kSeed);
+  const auto metadata = gguf_fixtures::inkling2Metadata(f.layout);
+  const std::vector<gg::Key> adapterKeys{gg::stringKey("general.architecture", "inkling2_loop"),
+                                        gg::stringKey("general.type", "adapter"), gg::stringKey("adapter.type", "lora"),
+                                        gg::float32Key("adapter.lora.alpha", 32)};
+  metal::MetalBackend backend(metallib);
+  const bool apple7Or8 = backend.capabilities().isApple7Or8();
+  const auto forwardLoaded = [&](model::LoadedModel &loaded, size_t lanes) {
+    require(model::keyValueProjection(std::get<model::Inkling2LoopWeights>(loaded.target).layers.at(3)).has_value(),
+            "sliding fixture does not exercise the paired K/V projection");
+    Harness harness(backend, loaded);
+    std::vector<std::vector<uint32_t>> prompts{{11, 48, 85, 122}, {24, 61, 98, 135, 172}};
+    prompts.resize(lanes);
+    return harness.runLanes(prompts, false, 16);
+  };
+  const auto forward = [&](size_t lanes) {
+    auto loaded = model::loadModel(backend, f.root, descriptor);
+    return forwardLoaded(loaded, lanes);
+  };
+  constexpr uint32_t rank = 32;
+  for (const std::string projection : {"q", "k", "v", "output"}) {
+    const auto name = "blk.3.attn_" + projection + ".weight";
+    auto &w = *std::find_if(tensors.begin(), tensors.end(), [&](const auto &t) { return t.name == name; });
+    auto original = w.data;
+    const auto in = w.dims.at(0), out = w.dims.at(1);
+    const auto input = [&](uint64_t k) { return (13 * k + 7) % in; };
+    gg::Tensor a{name + ".lora_a", {in, rank}, model::ggml::kF32, gg::Bytes(in * rank * 4)};
+    gg::Tensor b{name + ".lora_b", {rank, out}, model::ggml::kF32, gg::Bytes(rank * out * 4)};
+    for (uint32_t k = 0; k < rank; ++k) gguf_fixtures::storeFloat(a.data, k * in + input(k), 1);
+    const uint64_t blocks = in / 32;
+    for (uint64_t j = 0; j < out; j += 2) {
+      const uint32_t k = (j / 2) % rank;
+      gguf_fixtures::storeFloat(b.data, j * rank + k, 1);
+      auto *row = w.data.data() + j * blocks * 34;
+      std::fill_n(row, blocks * 34, uint8_t{0});
+      for (uint64_t block = 0; block < blocks; ++block) {
+        const uint16_t one = 0x3c00;
+        std::memcpy(row + block * 34, &one, sizeof(one));
+      }
+    }
+    test::writeFile(target, gg::file(metadata, tensors));
+    const size_t lanes = 2;
+    if (!apple7Or8) {
+      const auto stockSize = model::streamableWeights(f.root, descriptor, {}, false);
+      auto stockLoaded = model::loadModel(backend, f.root, descriptor);
+      const auto stockFingerprint = stockLoaded.manifestFingerprintSha256;
+      const auto noAdapter = forwardLoaded(stockLoaded, 2);
+      test::writeFile(f.root / "lora.gguf", gg::file(adapterKeys, {a, b}));
+      const auto withSidecarSize = model::streamableWeights(f.root, descriptor, {}, false);
+      require(!withSidecarSize.adapter && withSidecarSize.loadedBytes == stockSize.loadedBytes,
+              "Apple9+ streamableWeights did not ignore lora.gguf");
+      const model::Inkling2LoopAdapter explicitAdapter(f.root, f.layout);
+      const auto planned = model::plannedTargetGeometry(backend, f.root, descriptor, 0, nullptr,
+                                                        model::gguf::Float16Weights::Published, explicitAdapter);
+      require(planned.loraRank == 0, "Apple9+ plannedTargetGeometry did not ignore lora.gguf");
+      auto loadedWithSidecar = model::loadModel(backend, f.root, descriptor, {.adapter = explicitAdapter});
+      require(std::get<model::Inkling2LoopWeights>(loadedWithSidecar.target).loraRank == 0 &&
+                  loadedWithSidecar.manifestFingerprintSha256 == stockFingerprint,
+              "Apple9+ loadModel did not ignore lora.gguf");
+      require(forwardLoaded(loadedWithSidecar, 2) == noAdapter,
+              "Apple9+ logits changed with lora.gguf present");
+      test::writeFile(f.root / "lora.gguf", gg::Bytes{'b', 'a', 'd'});
+      auto loadedWithCorrupt = model::loadModel(backend, f.root, descriptor);
+      require(std::get<model::Inkling2LoopWeights>(loadedWithCorrupt.target).loraRank == 0 &&
+                  loadedWithCorrupt.manifestFingerprintSha256 == stockFingerprint,
+              "Apple9+ loadModel did not ignore corrupt lora.gguf");
+      std::filesystem::remove(f.root / "lora.gguf");
+      std::cout << "Inkling LoRA: ignored on Apple9+ (upstream parity) PASS\n";
+      return;
+    }
+    const auto noAdapter = forward(lanes);
+    test::writeFile(f.root / "lora.gguf", gg::file(adapterKeys, {a, b}));
+    const auto adapted = forward(lanes);
+    const auto single = projection == "q" ? forward(1) : decltype(adapted){};
+    std::filesystem::remove(f.root / "lora.gguf");
+    for (uint64_t j = 0; j < out; j += 2) {
+      const uint64_t i = input((j / 2) % rank);
+      w.data[(j * blocks + i / 32) * 34 + 2 + i % 32] = 1;
+    }
+    test::writeFile(target, gg::file(metadata, tensors));
+    const auto merged = forward(lanes);
+    for (size_t lane = 0; lane < lanes; ++lane)
+      for (size_t phase = 0; phase < 2; ++phase) {
+        const auto where = name + " lane " + std::to_string(lane) + (phase ? " verify" : " prefill");
+        require(merged[lane][phase] != noAdapter[lane][phase], where + ": ineffective reference");
+        require(adapted[lane][phase] == merged[lane][phase], where + ": differs from merged Q8");
+      }
+    if (!single.empty()) require(single == forward(1), name + ": one-lane full verify differs from merged Q8");
+    w.data = std::move(original);
+  }
+  std::cout << "Inkling LoRA Q/K/V/O: prefill and 16-row verify against merged Q8 PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
+      if (argc == 3 && std::string_view(argv[2]) == "--lora") {
+        checkLoraTarget(argv[1]);
+        return 0;
+      }
       if (argc == 4 && std::string_view(argv[2]) == "--write-fixture") {
         const std::filesystem::path directory(argv[3]);
         const Fixture fixture = writeFixture(directory);
@@ -1275,8 +1395,12 @@ int main(int argc, char **argv) {
       if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
+      splash::test::skipUnvalidatableOn(loaded.backend.capabilities().isApple7Or8());
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);
-      std::printf(failures ? "inkling2-target: %d failures\n" : "inkling2-target: passed\n", failures);
+      if (failures)
+        std::printf("inkling2-target: %d failures\n", failures);
+      else
+        std::printf("inkling2-target: %s\n", splash::test::passed("passed").c_str());
       return failures ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "inkling2-target: " << error.what() << '\n';

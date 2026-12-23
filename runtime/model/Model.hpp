@@ -1251,6 +1251,15 @@ public:
   // after the row's path, the rows ascending and each row's tokens in order.
   [[nodiscard]] virtual std::optional<std::string>
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) = 0;
+  // How many Metal command buffers a prefill command's heaviest layers end
+  // apart: none of its buffers holds more than about this share of the
+  // command (the scheduler's isolated prefill bound). One by default.
+  [[nodiscard]] virtual uint32_t prefillCommandBuffers() const noexcept { return 1; }
+  // The rows a prompt's last prefill command ends on a multiple of, its
+  // few rows past that left to a command of their own, and bounded prefill
+  // commands hold a multiple of (SchedulerConfig::tailAlignment); none by
+  // default.
+  [[nodiscard]] virtual uint32_t prefillTailAlignment() const noexcept { return 0; }
   virtual void end(uint64_t requestId) = 0;
 };
 

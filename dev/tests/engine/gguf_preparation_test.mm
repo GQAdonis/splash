@@ -1171,8 +1171,13 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
     model::SafetensorsTargetLoader files(backend, images, root, model::safetensorsTargetPlan(g));
     const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, g, files);
     const auto &head = weights.logitsProjection.blocks().segments.front();
-    check(head.uniformQ4K == (form == MuseGlimmerForm::Int4), "only Muse's INT4 projections have uniform coefficients");
-    if (form == MuseGlimmerForm::Int4) {
+    // Apple7/8 load Q4_K as stored (MuseGlimmer.cpp tries no compaction
+    // there): their tiles have no q4ku form.
+    const bool compacts = !backend.capabilities().isApple7Or8();
+    check(head.uniformQ4K == (compacts && form == MuseGlimmerForm::Int4),
+          compacts ? "only Muse's INT4 projections have uniform coefficients"
+                   : "Apple7/8 keep Muse's projections as stored (uniform Q4_K checks skipped)");
+    if (form == MuseGlimmerForm::Int4 && compacts) {
       model::WeightImages converted(backend, "fixture");
       model::GgufTargetLoader input(backend, converted, {path}, model::ggufTargetPlan(g));
       const auto gguf = model::loadMuseGlimmerWeights(backend, g, input);
@@ -2840,6 +2845,37 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
                 planned < header,
             "an Inkling-2-Mini checkpoint is sized as its plan loads it, its F32 gates of BF16's values as BF16" +
                 mode);
+      if (weights == Float16Weights::Published) {
+        // A streamed store's budget loses the entire aligned image, not
+        // just its tensor payloads; the experts themselves did not change.
+        const model::gguf::PlanOptions streams{.streamExperts = true, .weights = weights};
+        const auto stock = model::streamableWeights(root, descriptor, streams, true);
+        const auto adapterPath = root / "lora.gguf";
+        splash::test::writeFile(adapterPath, test_gguf::file(
+            {test_gguf::stringKey("general.architecture", "inkling2"), test_gguf::stringKey("general.type", "adapter"),
+             test_gguf::stringKey("adapter.type", "lora"), test_gguf::float32Key("adapter.lora.alpha", 1)},
+            {{"blk.0.attn_q.weight.lora_a", {g.hiddenSize, 1}, model::ggml::kF16, test_gguf::Bytes(2 * g.hiddenSize)},
+             {"blk.0.attn_q.weight.lora_b", {1, g.attentionWidth}, model::ggml::kF16,
+              test_gguf::Bytes(2 * g.attentionWidth)}}));
+        const auto adapted = model::streamableWeights(root, descriptor, streams, true);
+        const auto apple9 = model::streamableWeights(root, descriptor, streams, false);
+        splash::test::writeFile(adapterPath, std::vector<uint8_t>{'b', 'a', 'd'});
+        const auto apple9Invalid = model::streamableWeights(root, descriptor, streams, false);
+        std::filesystem::remove(adapterPath);
+        const auto before = backend.memoryStats().allocatedBytes;
+        model::WeightImages images(backend, "sizing");
+        model::Inkling2LoopWeights target;
+        target.layout = g;
+        target.layers.resize(g.weightLayers);
+        adapted.adapter.value().load(images, target);
+        const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+        check(allocated == 3 * model::kWeightFileAlignment && adapted.loadedBytes == stock.loadedBytes + allocated &&
+                  adapted.expertBytes == stock.expertBytes && adapted.expertMinimumBytes == stock.expertMinimumBytes &&
+                  target.loraRank == 1 && !apple9.adapter && apple9.loadedBytes == stock.loadedBytes &&
+                  apple9.expertBytes == stock.expertBytes && !apple9Invalid.adapter &&
+                  apple9Invalid.loadedBytes == stock.loadedBytes,
+              "streamed expert sizing charges the allocated adapter image on Apple7/8 and ignores it on Apple9+");
+      }
     }
     model::WeightSource source(path);
     const std::vector<std::string> converted =
@@ -2942,6 +2978,82 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
             conversionOf(otherPlans, layer + "loop_ffn_ctrl_gain.weight") == model::gguf::Conversion::NarrowToBfloat16,
         "an Inkling-2-Mini GGUF call of gates one of which holds another value loads them all F32, as stored; "
         "its other calls as BF16 rows");
+
+  // A checkpoint whose call of message gates mixes F16 and BF16 counts the F16
+  // tensor as F32 (floatKernelRows widens F16 to F32), so the whole mixed call
+  // widens to F32 while unmixed BF16 calls stay BF16.
+  std::vector<splash::test::SyntheticTensor> mixedF16Shard = bfloatShard;
+  const std::string releaseLayer = models[Release] + "layers." + std::to_string(g.loopFirstLayer) + ".";
+  const std::string f16GateName = releaseLayer + "controllers.attn.down_weight";
+  for (splash::test::SyntheticTensor &tensor : mixedF16Shard) {
+    if (tensor.name != f16GateName) continue;
+    tensor.dtype = "F16";
+    for (size_t offset = 0; offset + 2 <= tensor.data.size(); offset += 2) {
+      uint16_t b = 0;
+      std::memcpy(&b, tensor.data.data() + offset, 2);
+      const uint32_t bits = uint32_t{b} << 16;
+      float value = 0.0f;
+      std::memcpy(&value, &bits, 4);
+      const uint16_t h = f2h(value);
+      std::memcpy(tensor.data.data() + offset, &h, 2);
+    }
+  }
+  splash::test::writeSyntheticShard(directory / "inkling2-mixed-f16-gates" / "target" / "model.safetensors",
+                                    mixedF16Shard);
+  const model::SafetensorsCheckpoint mixedF16Checkpoint(directory / "inkling2-mixed-f16-gates" / "target");
+  const std::vector<model::gguf::Image> mixedF16Plans =
+      model::safetensorsTargetPlan(g).images(mixedF16Checkpoint, reading).images;
+  const std::vector<std::string> mixedF16Written = written(mixedF16Plans);
+  check(conversionOf(mixedF16Plans, f16GateName) == model::gguf::Conversion::WidenToFloat32 &&
+            conversionOf(mixedF16Plans, releaseLayer + "controllers.v.gain_weight") ==
+                model::gguf::Conversion::WidenToFloat32 &&
+            conversionOf(mixedF16Plans, releaseLayer + "controllers.mlp.gain_weight") ==
+                model::gguf::Conversion::None &&
+            mixedF16Written.size() == kept.size(),
+        "an Inkling-2-Mini safetensors call of gates mixing F16 and BF16 widens the whole call to F32; "
+        "its unmixed BF16 calls stay BF16");
+
+  // Every tensor the images hold as F32 values stored as F16, where F16 holds
+  // its values, in each naming's layout (transposed relative biases, packed
+  // gates): the values widen back, so the images are the same, byte for byte.
+  for (int naming = 0; naming < kNamings; ++naming) {
+    const model::SafetensorsCheckpoint base(directory / ("inkling2-" + std::to_string(naming)) / "target");
+    const std::vector<model::gguf::Image> basePlans = model::safetensorsTargetPlan(g).images(base, {}).images;
+    size_t halved = 0, transposed = 0;
+    std::vector<splash::test::SyntheticTensor> shard;
+    for (const splash::test::SyntheticTensor &tensor : shards[naming]) {
+      shard.push_back(tensor);
+      const auto conversion = conversionOf(basePlans, tensor.name);
+      const bool wide = tensor.dtype == "F32";
+      if (!conversion || tensor.data.empty() ||
+          !((wide && *conversion == model::gguf::Conversion::None) ||
+            *conversion == model::gguf::Conversion::WidenToFloat32 ||
+            *conversion == model::gguf::Conversion::TransposeToFloat32))
+        continue;
+      const size_t width = wide ? 4 : 2, count = tensor.data.size() / width;
+      std::vector<uint8_t> halves(count * 2);
+      bool exact = true;
+      for (size_t i = 0; i < count; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, tensor.data.data() + i * width, width);
+        const float value = std::bit_cast<float>(wide ? bits : bits << 16);
+        const uint16_t half = f2h(value);
+        exact &= splash::widenFloat16(half) == value;
+        std::memcpy(halves.data() + 2 * i, &half, 2);
+      }
+      if (!exact) continue;
+      shard.back() = {tensor.name, "F16", tensor.shape, std::move(halves)};
+      ++halved;
+      transposed += *conversion == model::gguf::Conversion::TransposeToFloat32;
+    }
+    const auto root = directory / ("inkling2-f16-" + std::to_string(naming)) / "target";
+    splash::test::writeSyntheticShard(root / "model.safetensors", shard);
+    const model::SafetensorsCheckpoint checkpoint(root);
+    check(halved && written(model::safetensorsTargetPlan(g).images(checkpoint, {}).images) == written(basePlans),
+          std::string("an Inkling-2-Mini checkpoint of F16 tensors in ") + namings[naming] +
+              " layout writes the same images (" + std::to_string(halved) + " tensors, " +
+              std::to_string(transposed) + " transposed)");
+  }
 }
 
 } // namespace
@@ -2955,6 +3067,7 @@ int main(int argc, char **argv) {
     const splash::test::TemporaryDirectory directory("splash-gguf-preparation");
     const Goldens hashes = goldens(argv[2], @"gguf_images");
     MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkPairedHeadReads(directory.path());
     checkPipelineOrder();
     checkMxfp8Blocks();
@@ -2987,7 +3100,9 @@ int main(int argc, char **argv) {
     guarded("an FP8 PLE table", [&] { checkFloat8Table(backend, directory.path()); });
     guarded("integer sources", [&] { checkIntegerSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
-    std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",
+    std::printf("%s (%d failures)\n",
+                failures ? "GGUF preparation tests FAILED"
+                         : ("GGUF preparation tests " + splash::test::passed("passed")).c_str(),
                 failures);
     return failures ? 1 : 0;
   }

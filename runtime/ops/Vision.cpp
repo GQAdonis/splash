@@ -175,7 +175,8 @@ uint64_t Vision::scratchBytes(const VisionLayout &layout,
 
 Vision::Vision(metal::MetalBackend &backend, const VisionWeights &model,
                uint32_t maximumPatches)
-    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()) {
+    : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()),
+      attention_(backend.capabilities()) {
   // Its layout, patches and scratch's size first, then its weights.
   static_cast<void>(scratchBytes(model.layout, maximumPatches));
   requireWeights(model);
@@ -239,7 +240,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
                scratch(Scratch::Values)},
               qkvParams, {padded, 1, 1});
     // Every patch attends every patch of the image.
-    DenseAttention::add(graph, attention, layout.heads, layout.headDimension, tokens, scale);
+    attention_.add(graph, attention, layout.heads, layout.headDimension, tokens, scale);
     dense_.add(graph, block.projection, hiddenSize, hiddenSize, context, hidden, tokens, DenseEpilogue::Residual);
     Normalization::addLayer(graph, hidden, block.norm2, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.upProjection, layout.paddedIntermediateSize, hiddenSize, normalized,

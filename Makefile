@@ -197,6 +197,8 @@ $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
+$(METAL_BUILD)/shared/gguf_repack_apple7_8.air: runtime/metal/kernels/shared/gguf_repack.metal
+
 $(LIB): $(PRODUCTION_AIRS)
 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
 
@@ -344,6 +346,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/Inkling2Loop.cpp \
+	runtime/model/Inkling2LoopAdapter.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \
 	runtime/model/Inkling2LoopSafetensors.cpp \
 	runtime/model/Inkling2LoopSteps.cpp \

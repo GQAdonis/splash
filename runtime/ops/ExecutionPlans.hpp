@@ -59,6 +59,7 @@ public:
   // the same plans on Apple10 and Apple11 (prefillTakes).
   [[nodiscard]] const Linear &draftDecodeLinear() const noexcept { return draftDecodeLinear_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return linear_.calibration(); }
+  [[nodiscard]] AttentionTile attentionTile() const noexcept { return attentionTile_; }
   // What the target's plans round to int8 activations, as the start's
   // precision line names it: `bf16` with int8 activations off; else `auto`
   // and the int8 paths its plans have selected so far (Int8PathsTaken),
@@ -95,6 +96,8 @@ public:
   // router format, and the kernels `kernels` says its layers run that follow
   // its rows: its message gates' tiles (MessageGate::plan) and its
   // hyper-connection mix norms' kernel (HyperConnection::normGroupRows).
+  // On Apple7/8 a step of 33-56 rows runs its projections in two passes
+  // (LinearPlan::passes), whose second's tile and height start classes too.
   // A decode step's attention and GDN kernels follow its lane cap, not
   // its rows; its norms and heads follow its projections' plans. The choice
   // of a cycle's rows prices a class by a step of its last rows
@@ -114,10 +117,16 @@ public:
   [[nodiscard]] std::vector<uint32_t> betweenRowClasses(bool trellis = false) const;
 
   // The attention of a command's sequences (PagedAttention::plan) whose
-  // dispatches fit `capacity`, the workspace bound to it.
+  // dispatches fit `capacity`, the workspace bound to it, in pieces of at
+  // most about `pieceWork` row-history pairs where one is given.
   [[nodiscard]] AttentionPlan attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                         kv::Layout layout, AttentionWorkspace capacity, StepKind step,
-                                        AttentionVariant variant = {}) const;
+                                        AttentionVariant variant = {}, uint64_t pieceWork = 0) const;
+  // The piece work of a prompt chunk's attention: Apple7/8's, whose register
+  // tile it runs, bounds each dispatch for the display; none elsewhere.
+  [[nodiscard]] uint64_t prefillAttentionPieceWork() const noexcept {
+    return attentionTile_ == AttentionTile::Register ? kApple7PrefillAttentionPieceWork : 0;
+  }
   [[nodiscard]] DraftAttentionPlan draftAttention(
       DraftAttentionShape shape, uint32_t lanes) const;
   // The shards of each proposal row's top-16 in a draft step of `lanes`
@@ -160,6 +169,8 @@ private:
   Linear decodeLinear_;
   Linear draftLinear_;
   Linear draftDecodeLinear_;
+  // Apple7/8 have no bfloat matrix arithmetic.
+  AttentionTile attentionTile_ = AttentionTile::Mpp;
 };
 
 } // namespace splash::ops

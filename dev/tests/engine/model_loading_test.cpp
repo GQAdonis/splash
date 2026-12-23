@@ -3,6 +3,8 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestGguf.hpp"
+#include "Bfloat16.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
@@ -698,6 +700,8 @@ void testSyntheticModel(MetalBackend &backend,
     const VisionLayout vision = syntheticVision();
     SyntheticAccounting expected =
         writeSyntheticModel(root, target, draft, vision);
+    // Sidecars do not participate in discovery, sizing or identity for Qwen.
+    std::ofstream(root / "lora.gguf") << "not a GGUF";
     uint64_t baseline = backend.memoryStats().allocatedBytes;
     uint64_t actualTrackedBytes = 0;
     {
@@ -2199,6 +2203,262 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
     require(refused, "a PLE table scaled by 2 was not refused by its weight_scale");
 }
 
+void testInklingLora(MetalBackend &backend, const std::filesystem::path &root) {
+    namespace gg = splash::test::gguf;
+    using namespace splash::model;
+    const auto path = root / "lora.gguf";
+    const std::vector<gg::Key> keys{
+        gg::stringKey("general.architecture", "inkling2_loop"),
+        gg::stringKey("general.type", "adapter"), gg::stringKey("adapter.type", "lora"),
+        gg::float32Key("adapter.lora.alpha", 4.0f)};
+    const std::vector<float> aValues{1, 2, 3, 4, 5, 6, 7, 8};
+    gg::Bytes aBytes(aValues.size() * sizeof(float));
+    std::memcpy(aBytes.data(), aValues.data(), aBytes.size());
+    const std::vector<uint16_t> bValues{0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600};
+    gg::Bytes bBytes(bValues.size() * sizeof(uint16_t));
+    std::memcpy(bBytes.data(), bValues.data(), bBytes.size());
+    std::vector<gg::Tensor> tensors{
+        {"blk.0.attn_q.weight.lora_a", {4, 2}, ggml::kF32, aBytes},
+        {"blk.0.attn_q.weight.lora_b", {2, 3}, ggml::kF16, bBytes}};
+    const auto write = [&](const auto &metadata, const auto &ts) {
+        const auto bytes = gg::file(metadata, ts);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    };
+    const auto weights = [] {
+        Inkling2LoopWeights w;
+        w.layout.weightLayers = 1;
+        w.layout.hiddenSize = 4;
+        w.layout.attentionWidth = 3;
+        w.layers.resize(1);
+        return w;
+    };
+    auto w = weights();
+    WeightImages images(backend, "fixture");
+    const uint64_t baseline = backend.memoryStats().allocatedBytes;
+    Inkling2LoopAdapter absent(root, w.layout);
+    absent.load(images, w);
+    require(!absent.bytes() && !w.loraRank && w.files.empty(), "absent adapter allocated an image");
+    write(keys, tensors);
+    const Inkling2LoopAdapter plan(root, w.layout);
+    const auto digest = weightDigest(gg::file(keys, tensors));
+    require(plan.bytes() == 3 * kWeightFileAlignment && backend.memoryStats().allocatedBytes == baseline,
+            "adapter sizing allocated weights or missed image alignment");
+
+    // Replace the path after planning but before upload; later also change
+    // the original inode. Neither can alter this plan or its restore.
+    const auto original = root / "original.gguf";
+    std::filesystem::rename(path, original);
+    const float replacement = -3;
+    std::memcpy(tensors[0].data.data(), &replacement, sizeof(replacement));
+    write(keys, tensors);
+    std::ofstream(original, std::ios::binary | std::ios::trunc) << "changed";
+    plan.load(images, w);
+    require(w.layers[0].loraQ && !w.layers[0].loraK && !w.layers[0].loraV && !w.layers[0].loraO &&
+                w.loraRank == 2 && w.files.size() == 1 && w.files[0].contentIdentity == digest &&
+                declaredBytes(w.files) == plan.bytes() && backend.memoryStats().allocatedBytes == baseline + plan.bytes(),
+            "adapter plan, loaded image and manifest disagree");
+    const auto &lora = *w.layers[0].loraQ;
+    const auto checkValues = [&] {
+        require(lora.rank == 2 && lora.scale == 2 && lora.a.contents() && lora.b.contents() &&
+                    std::memcmp(lora.b.contents(), bBytes.data(), bBytes.size()) == 0,
+                "partial LoRA pair or F16 values changed");
+        const auto *a = static_cast<const _Float16 *>(lora.a.contents());
+        for (size_t i = 0; i < aValues.size(); ++i)
+            require(static_cast<float>(a[i]) == aValues[i], "F32 LoRA conversion changed values");
+    };
+    checkValues();
+    images.release();
+    require(!lora.a.contents() && !lora.b.contents() && backend.memoryStats().allocatedBytes == baseline,
+            "weight release kept the adapter resident");
+    splash::test::restoreWeights(images);
+    checkValues();
+    images.release();
+    // Geometry reads a reserved image: its views have sizes and ranks, but
+    // their bytes are not allocated until restore.
+    tensors.push_back({"blk.0.attn_output.weight.lora_a", {3, 1}, ggml::kF16, gg::Bytes(6)});
+    tensors.push_back({"blk.0.attn_output.weight.lora_b", {1, 4}, ggml::kF16, gg::Bytes(8)});
+    write(keys, tensors);
+    tensors.resize(2);
+    WeightImages reserved(backend, "fixture");
+    reserved.release();
+    auto changed = weights();
+    Inkling2LoopAdapter(root, changed.layout).load(reserved, changed);
+    require(changed.files[0].contentIdentity != digest && changed.loraRank == 2 && changed.layers[0].loraQ &&
+                changed.layers[0].loraO && changed.layers[0].loraO->rank == 1 &&
+                !changed.layers[0].loraQ->a.contents() && changed.layers[0].loraQ->a.sizeBytes() == 16 &&
+                backend.memoryStats().allocatedBytes == baseline, "reserved adapter lost its geometry or identity");
+    const auto invalid = [&](const char *why) {
+        rejects([&] { (void)Inkling2LoopAdapter(root, w.layout); }, why, "invalid LoRA passed planning");
+    };
+    const auto bad = [&](const auto &metadata, const auto &ts, const char *why) { write(metadata, ts); invalid(why); };
+    auto ts = tensors;
+    ts.pop_back();
+    bad(keys, ts, "incomplete");
+    ts.push_back({"blk.0.attn_q.weight.lora_b", {2, 4}, ggml::kF16, gg::Bytes(16)});
+    bad(keys, ts, "shape");
+    ts = tensors;
+    ts[1].type = ggml::kBF16;
+    bad(keys, ts, "tensor type");
+    ts = tensors;
+    ts.push_back({"unexpected", {1}, ggml::kF16, gg::Bytes(2)});
+    bad(keys, ts, "tensor name");
+    ts = tensors;
+    ts[1].displacement = uint64_t{0} - gg::kAlignment;
+    bad(keys, ts, "overlapping");
+    ts[1].displacement = gg::kAlignment;
+    bad(keys, ts, "end of the file");
+    for (const uint16_t bits : {0x7c00, 0xfc00, 0x7e00}) {
+        ts = tensors;
+        std::memcpy(ts[1].data.data(), &bits, sizeof(bits));
+        bad(keys, ts, "non-finite");
+    }
+    for (float invalidFloat : {65505.0f, -70000.0f, std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN()}) {
+        ts = tensors;
+        std::memcpy(ts[0].data.data(), &invalidFloat, sizeof(invalidFloat));
+        bad(keys, ts, "finite F16 range");
+    }
+    for (const auto &key : {gg::stringKey("adapter.variant", "dora"), gg::boolKey("general.quantization_version", true),
+                            gg::stringArrayKey("general.name", {"not a scalar"})}) {
+        auto metadata = keys;
+        metadata.push_back(key);
+        bad(metadata, tensors, "metadata");
+    }
+    auto metadata = keys;
+    metadata.back() = gg::float32Key("adapter.lora.alpha", -1.0f);
+    bad(metadata, tensors, "alpha");
+    // A sparse file changes only the declared length, not fixture memory.
+    std::filesystem::resize_file(path, (256ull << 20) + 1);
+    invalid("size limit");
+}
+
+// An MLX MoE checkpoint stored with F16 scales, biases, norms, GDN parameters,
+// router, shared-expert gate and token table loads cleanly: BF16-target
+// tensors (affine scales and biases, direct norms, conv1d, dt_bias) match its
+// BF16-rounded copy byte for byte, F32-target tensors (centered norms, A_log
+// decay, shared-expert gate, and an unquantized F16 router) widen from F16
+// without losing precision, and an unquantized F16 token table loads as its
+// F16 rows.
+void testSyntheticFloat16Checkpoint(MetalBackend &backend, const std::filesystem::path &root) {
+    const auto target = syntheticTarget<Qwen3_6MoeLayout>();
+    const auto bitsAndGroup = [](const std::string &) -> std::pair<uint32_t, uint32_t> { return {4, 64}; };
+    auto base = splash::test::mlxTargetTensors(target, bitsAndGroup);
+    std::erase_if(base, [](const SyntheticTensor &t) {
+        return t.name.ends_with("shared_expert_gate.scales") || t.name.ends_with("shared_expert_gate.biases");
+    });
+    const auto elementCount = [](const std::vector<uint64_t> &shape) {
+        uint64_t n = 1;
+        for (uint64_t d : shape) n *= d;
+        return n;
+    };
+    for (SyntheticTensor &t : base) {
+        if (t.name.ends_with("shared_expert_gate.weight")) t = {t.name, "BF16", {1, target.hiddenSize}};
+    }
+    const auto imageBytes = [](const splash::model::LoadedModel &loaded) {
+        std::vector<std::vector<uint8_t>> result;
+        for (const auto &image : loaded.images->contents())
+            result.emplace_back(image.bytes.begin(), image.bytes.end());
+        return result;
+    };
+    for (const bool below : {false, true}) {
+        const std::string tag = below ? "below" : "multipliers";
+        std::vector<SyntheticTensor> f16, bf16;
+        uint32_t seed = below ? 71u : 13u;
+        for (const SyntheticTensor &t : base) {
+            if (t.dtype != "BF16") {
+                std::vector<uint8_t> codes(elementCount(t.shape) * 4);
+                for (size_t i = 0; i < codes.size(); ++i) codes[i] = static_cast<uint8_t>((i * 29u + seed) & 0xFFu);
+                f16.push_back({t.name, t.dtype, t.shape, codes});
+                bf16.push_back({t.name, t.dtype, t.shape, std::move(codes)});
+                ++seed;
+                continue;
+            }
+            const uint64_t count = elementCount(t.shape);
+            std::vector<uint8_t> f16Bytes(count * 2), bf16Bytes(count * 2);
+            const bool qkNorm = t.name.ends_with("q_norm.weight") || t.name.ends_with("k_norm.weight");
+            // F32-widened tensors keep exact F16 precision directly, so pick
+            // BF16-exact F16 values there to compare whole images byte for
+            // byte, and non-BF16-exact F16 values on every BF16-rounded tensor
+            // to exercise RNE rounding.
+            const bool widened = t.name.ends_with("A_log") || t.name.ends_with("shared_expert_gate.weight") ||
+                                 (below && t.name.ends_with("norm.weight"));
+            for (uint64_t i = 0; i < count; ++i) {
+                const float value =
+                    qkNorm    ? (below ? 0.5f : 1.501953125f)
+                    : widened ? static_cast<float>(int((i * 11u + seed) % 15u) - 7) * 0.25f
+                              : (static_cast<float>(int((i * 19u + seed) % 23u) - 11) * 0.1f + 0.03125f);
+                const uint16_t h = gguf_reference::f2h(value);
+                const uint16_t b = splash::roundBfloat16(splash::widenFloat16(h));
+                std::memcpy(f16Bytes.data() + 2 * i, &h, 2);
+                std::memcpy(bf16Bytes.data() + 2 * i, &b, 2);
+            }
+            f16.push_back({t.name, "F16", t.shape, std::move(f16Bytes)});
+            bf16.push_back({t.name, "BF16", t.shape, std::move(bf16Bytes)});
+            ++seed;
+        }
+        const std::filesystem::path f16Root = root / ("f16-" + tag), bf16Root = root / ("bf16-" + tag);
+        const ModelDescriptor f16Descriptor = writeBlockModel(f16Root, target, f16);
+        const ModelDescriptor bf16Descriptor = writeBlockModel(bf16Root, target, bf16);
+        const uint64_t planned = splash::model::streamableWeights(f16Root, f16Descriptor, {}).loadedBytes;
+        const auto f16Model = loadModel(backend, f16Root, f16Descriptor);
+        const auto bf16Model = loadModel(backend, bf16Root, bf16Descriptor);
+        const auto &f16Weights = std::get<Qwen3_6MoeWeights>(f16Model.target);
+        require(imageBytes(f16Model) == imageBytes(bf16Model),
+                "F16 MLX checkpoint (" + tag + ") did not prepare byte-identical images to its BF16 copy");
+        require(f16Model.manifestFingerprintSha256 == bf16Model.manifestFingerprintSha256,
+                "F16 MLX checkpoint (" + tag + ") manifest fingerprint differed from its BF16 copy");
+        require(declaredBytes(f16Weights.files) + declaredBytes(f16Model.draft.files) == planned,
+                "streamableWeights does not match what an F16 MLX checkpoint loads");
+    }
+    // Unquantized F16 token table loads natively as GGUF_FMT_F16 with exact
+    // F16 bytes, and an unquantized F16 router widens losslessly to F32.
+    std::vector<SyntheticTensor> unquantized = base;
+    std::erase_if(unquantized, [](const SyntheticTensor &t) {
+        return t.name.ends_with("embed_tokens.scales") || t.name.ends_with("embed_tokens.biases") ||
+               t.name.ends_with("mlp.gate.scales") || t.name.ends_with("mlp.gate.biases");
+    });
+    std::vector<uint8_t> embedBytes(uint64_t{target.vocabularySize} * target.hiddenSize * 2);
+    for (uint64_t i = 0; i < embedBytes.size() / 2; ++i) {
+        const uint16_t h = gguf_reference::f2h(static_cast<float>(int(i % 19u) - 9) * 0.1f);
+        std::memcpy(embedBytes.data() + 2 * i, &h, 2);
+    }
+    const uint64_t routerValues = uint64_t{target.experts} * target.hiddenSize;
+    std::vector<uint8_t> routerF16(routerValues * 2);
+    std::vector<float> routerExpectedF32(routerValues);
+    for (uint64_t i = 0; i < routerValues; ++i) {
+        const uint16_t h = gguf_reference::f2h(static_cast<float>(int(i % 23u) - 11) * 0.1f + 0.03125f);
+        std::memcpy(routerF16.data() + 2 * i, &h, 2);
+        routerExpectedF32[i] = splash::widenFloat16(h);
+    }
+    for (SyntheticTensor &t : unquantized) {
+        if (t.name.ends_with("embed_tokens.weight")) {
+            t = {t.name, "F16", {target.vocabularySize, target.hiddenSize}, embedBytes};
+        } else if (t.name.ends_with("mlp.gate.weight")) {
+            t = {t.name, "F16", {target.experts, target.hiddenSize}, routerF16};
+        } else if (t.dtype == "BF16") {
+            const uint64_t count = elementCount(t.shape);
+            std::vector<uint8_t> bytes(count * 2);
+            const uint16_t h = gguf_reference::f2h(
+                t.name.ends_with("q_norm.weight") || t.name.ends_with("k_norm.weight") ? 1.5f : 0.125f);
+            for (uint64_t i = 0; i < count; ++i) std::memcpy(bytes.data() + 2 * i, &h, 2);
+            t = {t.name, "F16", t.shape, std::move(bytes)};
+        }
+    }
+    const std::filesystem::path embedRoot = root / "f16-unquantized";
+    const ModelDescriptor embedDescriptor = writeBlockModel(embedRoot, target, unquantized);
+    const auto embedModel = loadModel(backend, embedRoot, embedDescriptor);
+    const auto &unqWeights = std::get<Qwen3_6MoeWeights>(embedModel.target);
+    const auto &embedRows = unqWeights.tokenEmbedding.rows();
+    require(embedRows.formatId == GGUF_FMT_F16 &&
+                std::memcmp(embedRows.rows.contents(), embedBytes.data(), embedBytes.size()) == 0,
+            "an unquantized F16 token table did not load as its F16 rows");
+    const auto &router = unqWeights.layers[0].ffn.router;
+    require(router.formatId == splash::ops::QuantizedSegment::kFloat32 &&
+                std::memcmp(router.plane0.contents(), routerExpectedF32.data(), routerValues * sizeof(float)) == 0,
+            "an unquantized F16 router did not widen losslessly to F32");
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -2208,6 +2468,7 @@ int main(int argc, const char *argv[]) {
         testStartupCapabilities();
         MetalBackend backend(argv[1]);
         TempDirectory temporary;
+        testInklingLora(backend, temporary.path());
         testWeightImages(backend, temporary.path());
         testReservedImages(backend, temporary.path());
         testRestoreAdmission(backend, temporary.path());
@@ -2218,6 +2479,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticModel(production, temporary.path() / "model");
         testSyntheticBlockModel(production, temporary.path() / "block-model");
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
+        testSyntheticFloat16Checkpoint(production, temporary.path() / "f16-checkpoint");
         testSyntheticFlintModel(production, temporary.path() / "flint-model");
         testSyntheticFlashNext(production, temporary.path() / "flash-next");
         testSyntheticFlashNextSixteenBit(production, temporary.path() / "flash-next-16-bit");

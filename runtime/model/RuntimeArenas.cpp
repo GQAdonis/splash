@@ -1,6 +1,7 @@
 #include "model/RuntimeArenas.hpp"
 
 #include "metal/abi/DraftAttention.h"
+#include "ops/AneFfn.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
@@ -163,6 +164,9 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   ops::LinearScratchSize linear;
   for (const auto &projection : geometry.target.prefillProjections)
     linear.include(operators.linear().scratchSize(projection, rows));
+  if (geometry.target.ffnKind == QwenFfnKind::Dense)
+    for (const auto &projection : geometry.target.gateUpProjections)
+      linear.include(ops::AneFfn::prefillScratchSize(operators.linear(), projection, rows));
   const auto &draft = geometry.draft;
   for (const ops::ProjectionShape projection :
        {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
@@ -217,7 +221,7 @@ PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry, const ops
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                             const ops::ExecutionPlans &operators) {
   return checkedAdd(prefillArenaLayout(geometry, operators).bytes,
-                    geometry.targetScratch.prefill,
+                    geometry.targetScratch(operators).prefill,
                     "prefill scratch");
 }
 
@@ -439,7 +443,7 @@ uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, uint32_t pages) {
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                            const ops::ExecutionPlans &operators) {
   return checkedAdd(decodeArenaBytes(geometry, operators),
-                    geometry.targetScratch.decode,
+                    geometry.targetScratch(operators).decode,
                     "decode scratch");
 }
 

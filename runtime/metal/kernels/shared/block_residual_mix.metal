@@ -380,4 +380,173 @@ kernel void block_residual_mix_convolved(
 BLOCK_RESIDUAL_MIX_NORM_INSTANCE(bfloat, "")
 BLOCK_RESIDUAL_MIX_NORM_INSTANCE(float, "_f32")
 #undef BLOCK_RESIDUAL_MIX_NORM_INSTANCE
+
+// Apple7/8 (_apple7) variants, which Apple7/8 compile in place of upstream's
+// instances (MetalBackend's createPipeline), kept separate from upstream's
+// functions so Apple9+ AIR is unchanged. Their score inverse RMS uses
+// precise::rsqrt: Apple7/8's fast rsqrt left the mix's outputs 1.33 times
+// 1.7.4's worst error against fp64 on the M1 Pro, 1.04 times with it
+// (convolution-mix-kernels, mixConvPrecisionTest).
+MIX_INLINE float mix_inverse_precise(threadgroup const float *slot, uint hidden, uint lane) {
+  return precise::rsqrt(fma(mix_total(slot, lane), 1.0f / hidden, kRmsEpsilon));
+}
+template <uint Slots, uint Queries, class States>
+MIX_INLINE void mix_coefficients_precise(thread const States &states, uint q, constant BlockResidualMixParams &p,
+                                         uint lane, threadgroup MixShared<Slots, Queries> &shared) {
+  float inverse[Slots], weight[Slots], maximum = -INFINITY, total = 0.0f;
+  states.each([&](uint s, float4) __attribute__((always_inline)) {
+    inverse[s] = mix_inverse_precise(shared.partials[s], p.hidden, lane);
+    weight[s] = mix_total(shared.partials[Slots * (1 + q) + s], lane) * inverse[s] * p.scale;
+    maximum = max(maximum, weight[s]);
+  });
+  states.each([&](uint s, float4) __attribute__((always_inline)) {
+    weight[s] = exp(weight[s] - maximum);
+    total += weight[s];
+  });
+  states.each([&](uint s, float4) __attribute__((always_inline)) {
+    if (lane == s) shared.coefficients[q][s] = weight[s] / total * inverse[s];
+  });
+}
+MIX_INLINE void mix_norm_row_precise(thread const MixStates &states, device const float *queries,
+                                     device const float *norm0, device const float *norm1, device const float *norm2,
+                                     device bfloat *row0, device bfloat *row1, device bfloat *row2,
+                                     constant BlockResidualMixParams &p, uint quad, uint lane, uint sg,
+                                     threadgroup MixRow &shared) {
+  mix_sums(states, queries, p.queries, p, quad, lane, sg, shared);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < p.queries) mix_coefficients_precise(states, sg, p, lane, shared);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  MixOutputs outputs{};
+  outputs.each(p.queries, [&](uint q, thread float4 &output) __attribute__((always_inline)) {
+    output = mix_output(states, q, shared);
+    mix_partial(shared.partials[q], dot(output, output), lane, sg);
+  });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  outputs.each(p.queries, [&](uint q, thread float4 &output) __attribute__((always_inline)) {
+    const float inverse = mix_inverse(shared.partials[q], p.hidden, lane);
+    if (quad >= p.hidden / 4) return;
+    device const float *norm = q == 0 ? norm0 : q == 1 ? norm1 : norm2;
+    device bfloat *row = q == 0 ? row0 : q == 1 ? row1 : row2;
+    *reinterpret_cast<device bfloat4 *>(row + 4 * quad) =
+        bfloat4((output * inverse) * *reinterpret_cast<device const float4 *>(norm + 4 * quad));
+  });
+}
+MIX_INLINE void mix_gate_row_precise(thread const MixStates &states, device const float *queries, device float *output,
+                                     device MessageGateRow &row, constant BlockResidualMixParams &p, uint quad,
+                                     uint lane, uint sg, threadgroup MixRow &shared) {
+  mix_sums(states, queries, p.queries, p, quad, lane, sg, shared);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < p.queries) mix_coefficients_precise(states, sg, p, lane, shared);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mix_gate_outputs(states, output, p, quad, lane, sg, shared);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mix_gate_inverse(row, p, lane, sg, shared);
+}
+template <class Current>
+kernel void block_residual_mix_norm_precise(device const bfloat *stack [[buffer(0)]],
+                                            device const Current *current [[buffer(1)]],
+                                            device const float *queries [[buffer(2)]], device const float *norm0 [[buffer(3)]],
+                                            device const float *norm1 [[buffer(4)]], device const float *norm2 [[buffer(5)]],
+                                            device bfloat *output0 [[buffer(6)]], device bfloat *output1 [[buffer(7)]],
+                                            device bfloat *output2 [[buffer(8)]], constant BlockResidualMixParams &p [[buffer(9)]],
+                                            uint row [[threadgroup_position_in_grid]], uint quad [[thread_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup MixRow shared;
+  if (row >= p.rows) return;
+  const ulong at = ulong(row) * p.hidden;
+  const MixStates states = mix_states(stack + at, mix_quad(current + at, p, quad), p, quad);
+  mix_norm_row_precise(states, queries, norm0, norm1, norm2, output0 + at, output1 + at, output2 + at, p, quad, lane, sg, shared);
+}
+kernel void block_residual_mix_apple7(device const bfloat *stack [[buffer(0)]], device const float *current [[buffer(1)]],
+                                      device const float *queries [[buffer(2)]], device float *output [[buffer(3)]],
+                                      device MessageGateRow *gates [[buffer(4)]], constant BlockResidualMixParams &p [[buffer(5)]],
+                                      uint row [[threadgroup_position_in_grid]], uint quad [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup MixRow shared;
+  if (row >= p.rows) return;
+  const ulong at = ulong(row) * p.hidden;
+  const MixStates states = mix_states(stack + at, mix_quad(current + at, p, quad), p, quad);
+  mix_gate_row_precise(states, queries, output + at * p.queries, gates[row], p, quad, lane, sg, shared);
+}
+kernel void block_residual_mix_messages_apple7(
+    device const bfloat *stack [[buffer(0)]], device const bfloat *current [[buffer(1)]],
+    device const float *queries [[buffer(2)]], device float *output [[buffer(3)]],
+    device MessageGateRow *gates [[buffer(4)]], device const bfloat *previous [[buffer(5)]],
+    device const float *message_queries [[buffer(6)]], constant BlockResidualMixParams &p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]], uint quad [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup MixRow shared;
+  threadgroup MessageRow messages;
+  if (row >= p.rows) return;
+  const ulong at = ulong(row) * p.hidden;
+  const MixStates states = mix_states(stack + at, mix_quad(current + at, p, quad), p, quad);
+  const MessageStates sources{mix_quad(previous + at, p, quad), mix_quad(previous + p.message_plane + at, p, quad)};
+  const uint message = sg - kQueries;
+  mix_sums(states, queries, p.queries, p, quad, lane, sg, shared);
+  mix_sums(sources, message_queries, kMessages, p, quad, lane, sg, messages);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < p.queries) mix_coefficients_precise(states, sg, p, lane, shared);
+  if (message < kMessages) mix_coefficients_precise(sources, message, p, lane, messages);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mix_gate_outputs(states, output + at * p.queries, p, quad, lane, sg, shared);
+#pragma unroll
+  for (uint m = 0; m < kMessages; ++m) {
+    const float4 value = mix_output(sources, m, messages);
+    mix_partial(messages.partials[m], dot(value, value), lane, sg);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mix_gate_inverse(gates[row], p, lane, sg, shared);
+  if (message >= kMessages) return;
+  const float inverse = mix_inverse(messages.partials[message], p.hidden, lane);
+  if (lane != 0) return;
+  gates[row].message_inverse[message] = inverse;
+#pragma unroll
+  for (uint s = 0; s < kMessageStates; ++s) gates[row].coefficients[message][s] = messages.coefficients[message][s];
+}
+kernel void block_residual_mix_norm_convolved_apple7(
+    device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
+    device const float *queries [[buffer(2)]], device const float *norm [[buffer(3)]],
+    device bfloat *output [[buffer(4)]], device const bfloat *input [[buffer(5)]],
+    device const float *taps [[buffer(6)]], device const bfloat *residual [[buffer(7)]],
+    device const SplashLaneRows *layout [[buffer(8)]], device const SplashTreeRow *tree [[buffer(9)]],
+    device bfloat *tape [[buffer(10)]], constant BlockResidualMixConvolutionParams &params [[buffer(11)]],
+    constant ulong *lanes [[buffer(12)]], uint row [[threadgroup_position_in_grid]],
+    uint quad [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup MixRow shared;
+  constant BlockResidualMixParams &p = params.mix;
+  if (row >= p.rows) return;
+  const ulong at = ulong(row) * p.hidden;
+  const float4 own = mix_convolved_quad(input, taps, residual, current, layout, tree, tape, lanes, params, row, quad);
+  const MixStates states = mix_states(stack + at, own, p, quad);
+  mix_norm_row_precise(states, queries, norm, norm, norm, output + at, output + at, output + at, p, quad, lane, sg, shared);
+}
+kernel void block_residual_mix_convolved_apple7(
+    device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
+    device const float *queries [[buffer(2)]], device float *output [[buffer(3)]],
+    device MessageGateRow *gates [[buffer(4)]], device const bfloat *input [[buffer(5)]],
+    device const float *taps [[buffer(6)]], device const bfloat *residual [[buffer(7)]],
+    device const SplashLaneRows *layout [[buffer(8)]], device const SplashTreeRow *tree [[buffer(9)]],
+    device bfloat *tape [[buffer(10)]], constant BlockResidualMixConvolutionParams &params [[buffer(11)]],
+    constant ulong *lanes [[buffer(12)]], uint row [[threadgroup_position_in_grid]],
+    uint quad [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup MixRow shared;
+  constant BlockResidualMixParams &p = params.mix;
+  if (row >= p.rows) return;
+  const ulong at = ulong(row) * p.hidden;
+  const float4 own = mix_convolved_quad(input, taps, residual, current, layout, tree, tape, lanes, params, row, quad);
+  const MixStates states = mix_states(stack + at, own, p, quad);
+  mix_gate_row_precise(states, queries, output + at, gates[row], p, quad, lane, sg, shared);
+}
+#define BLOCK_RESIDUAL_MIX_NORM_APPLE7_INSTANCE(Current, suffix)                                                      \
+  template [[host_name("block_residual_mix_norm" suffix "_apple7")]] kernel void                                      \
+  block_residual_mix_norm_precise<Current>(                                                                           \
+      device const bfloat *, device const Current *, device const float *, device const float *, device const float *, \
+      device const float *, device bfloat *, device bfloat *, device bfloat *, constant BlockResidualMixParams &,     \
+      uint, uint, uint, uint);
+BLOCK_RESIDUAL_MIX_NORM_APPLE7_INSTANCE(bfloat, "")
+BLOCK_RESIDUAL_MIX_NORM_APPLE7_INSTANCE(float, "_f32")
+#undef BLOCK_RESIDUAL_MIX_NORM_APPLE7_INSTANCE
 #undef MIX_INLINE

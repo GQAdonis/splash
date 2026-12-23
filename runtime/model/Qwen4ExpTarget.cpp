@@ -445,7 +445,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                 step.indexOffsets[layer],
                                 topBlocks,
                                 h.maskWords,
-                                h.scoreStride};
+                                h.scoreStride,
+                                operators_.attentionTile()};
   };
   bool sparse = false;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
@@ -476,7 +477,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
     const ops::IndexerSequence rows = qsaRows(sequence);
     ops::BlockIndexer::addPool(step.graph, {step.blocks[index].records, step.blocks[index].count, keys, pending},
                                indexer.keyNorm, b.ropeInverseFrequencies, geometry_.ropeScaling.attentionFactor(),
-                               rows);
+                               rows, operators_.calibration().simdgroupMma);
     ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(sequence.auxiliaryOut, layer),
                                   rows.firstPosition, sequence.rows);
     for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
@@ -547,7 +548,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                   {step.indexTables, step.indexOffsets[layer]},
                                   topBlocks,
                                   h.maskWords,
-                                  h.scoreStride};
+                                  h.scoreStride,
+                                  operators_.attentionTile()};
   const metal::MetalBuffer queries = rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth);
   // The layer's keys and block keys, which the commit reads after the last
   // layer, and each lane's pending keys before the step, in its auxiliary
@@ -562,7 +564,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
       ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys,
                                         b.laneRows, {lanes, step.rows, laneCap});
     ops::BlockIndexer::addTreePool(step.graph, pooled, blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
-                                   geometry_.ropeScaling.attentionFactor(), tree);
+                                   geometry_.ropeScaling.attentionFactor(), tree, operators_.calibration().simdgroupMma);
     return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   }
   addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows,
@@ -572,7 +574,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                         rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
                                         rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs), queries, pooled,
                                         blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
-                                        geometry_.ropeScaling.attentionFactor(), tree);
+                                        geometry_.ropeScaling.attentionFactor(), tree,
+                                        operators_.calibration().simdgroupMma);
   const metal::MetalBuffer rowMasks = rowsOf<uint32_t>(h.qsaRowMasks, 0, step.rows, 1);
   const ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};
   ops::BlockIndexer::addTreeSelect(step.graph, queries, blockKeys, h.qsaScores,
@@ -701,7 +704,7 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout, const QwenTargetGeometry &geometry,
-                                              uint32_t prefillChunks, uint64_t tableRowBytes) {
+                                              uint32_t prefillChunks, uint64_t tableRowBytes, bool) {
   return Qwen4Steps::scratchBytes(geometry, tableRowBytes, prefillChunks, layout.looped());
 }
 

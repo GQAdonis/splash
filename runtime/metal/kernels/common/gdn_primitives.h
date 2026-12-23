@@ -15,6 +15,8 @@ struct GdnConvHistory {
   device const bfloat *row_of[SPLASH_GDN_CONVOLUTION_TAPS - 1];
 
   bfloat at(uint row, uint channel) const { return row_of[row][channel]; }
+  // Row `row` itself, for a caller that reads many channels of it.
+  device const bfloat *row(uint row) const { return row_of[row]; }
 };
 
 inline GdnConvHistory gdn_conv_history(device const bfloat *carried, device const bfloat *rows, uint conv_dim,

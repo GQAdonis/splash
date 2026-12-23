@@ -149,32 +149,44 @@ struct ServeSettingsTests {
         #expect(ane.serveArguments(model: "a/b") == ServeSettings(values: ["--disable-ane": "true"]).serveArguments(model: "a/b"))
     }
 
+    @Test func sendsNeuralEngineOverridesWhenATargetCanUseThem() {
+        var options = ServeSettings(values: ["--ane-ffn-minimum-rows": "520"])
+        #expect(!options.serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: true)).contains("--ane-ffn-minimum-rows"))
+        options["--ane-ffn-share"] = "0.35"
+        #expect(Array(options.serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: true)).suffix(4))
+            == ["--ane-ffn-share", "0.35", "--ane-ffn-minimum-rows", "520"])
+        #expect(!options.usable(by: Self.moe).serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: true)).contains("--ane-ffn-share"))
+    }
+
     /// An option the others leave no effect says what it lacks.
     @Test func aDimmedOptionSaysWhatItNeeds() {
         let off = ServeSettings(values: ["--max-cache-disk": "0", "--language-only": "true", "--disable-ane": "true"])
         let ssd = "Turn on the SSD cache by choosing a size."
-        #expect(LaunchOption.all.filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
+        #expect(LaunchOption.options(apple7Or8: true).filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
             ["--sparse-kv-memory", ssd], ["--max-cache-disk-writes", ssd], ["--cache-history-spacing", ssd],
             ["--persistent-cache", ssd],
             ["--cache-dir", "Turn on “Keep after stopping”. \(ssd)"],
             ["--recalibrate-ane", "Turn on “Neural Engine for long prompts”."],
+            ["--ane-ffn-share", "Turn on “Neural Engine for long prompts”."],
+            ["--ane-ffn-minimum-rows", "Turn on “Neural Engine for long prompts”. Choose a Neural Engine share first."],
             ["--announce-served-name", "Add a model alias first."],
             ["--max-image-pixels", "Turn off “Text only” to enable vision."],
         ])
         // Only what it lacks.
-        let cacheDir = LaunchOption.all.first { $0.flag == "--cache-dir" }
+        let cacheDir = LaunchOption.options(apple7Or8: true).first { $0.flag == "--cache-dir" }
         #expect(cacheDir?.lacks(ServeSettings(values: ["--persistent-cache": "true", "--max-cache-disk": "0"])) == ssd)
-        let all = ServeSettings(values: ["--persistent-cache": "true", "--served-model-name": "a"])
-        #expect(LaunchOption.all.allSatisfy { $0.applies(all) && $0.lacks(all) == nil })
+        let all = ServeSettings(values: ["--persistent-cache": "true", "--served-model-name": "a", "--ane-ffn-share": "0.35"])
+        #expect(LaunchOption.options(apple7Or8: true).allSatisfy { $0.applies(all) && $0.lacks(all) == nil })
     }
 
     /// Flint's options, as the runtime reports its family: no vision, recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
     static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
-                                              "--disable-ane", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
+                                              "--disable-ane", "--recalibrate-ane", "--ane-ffn-share", "--ane-ffn-minimum-rows", "--max-image-pixels", "--default-reasoning-effort",
                                               "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
-    static let moe = ModelFamily(unusable: ["--ple-memory", "--ple-file-cache", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
+    static let moe = ModelFamily(unusable: ["--ple-memory", "--ple-file-cache", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane",
+                                             "--ane-ffn-share", "--ane-ffn-minimum-rows"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
     /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.

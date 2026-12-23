@@ -568,7 +568,7 @@ inline void gdn_decode_batch_phase(
     device const SplashLaneRows *lane_rows, constant GDNDecodeBatchParams &params,
     uint2 group, uint lane, uint simd_group,
     threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
-    device bfloat *table, device float *sums) {
+    device typename Table::Elem *table, device float *sums) {
   constexpr uint ValueWidth = ValueHeads * HeadDim;
   constexpr uint KvWidth = (KeyHeads + ValueHeads) * HeadDim;
   uint batch = group.y;
@@ -670,11 +670,11 @@ inline void gdn_decode_batch_phase(
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, nullptr, nullptr, gguf_sg::Table16, W, \
                     State, Simdgroups) \
   }
-// The out-projection's table (Layout: gguf_sg::Table16).
+// The out-projection's table (Layout: gguf_sg::Table16, or Apple7/8's gguf_sg::Table16F).
 #define GDN_DECODE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Layout, W, State, \
                                 Simdgroups) \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
-      device bfloat *table [[buffer(8)]], device float *sums [[buffer(9)]], \
+      device Layout::Elem *table [[buffer(8)]], device float *sums [[buffer(9)]], \
       constant GDNDecodeBatchParams &params [[buffer(10)]], constant ulong *lanes [[buffer(11)]], \
       GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \

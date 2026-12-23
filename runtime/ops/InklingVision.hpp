@@ -63,6 +63,7 @@ private:
   const VisionWeights &model_;
   uint32_t maximumPatches_ = 0;
   DenseLinear dense_;
+  DenseAttention attention_;
   ScratchArena arena_;
 };
 

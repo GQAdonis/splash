@@ -1,5 +1,6 @@
 #include "metal/kernels/common/attention_gate.h"
 #include "metal/kernels/common/paged_attention_tile.h"
+#include "metal/kernels/common/paged_attention_sgf.h"
 
 // The page loop (splash_paged_attention_tile) over the tiles of a dispatch's
 // sequences (SplashAttentionParams), each tile SPLASH_ATTENTION_TILE_ROWS
@@ -52,7 +53,7 @@ inline void splash_attention_split_phase(
 // output row (splash_attention_output), and with Table
 // into the out-projection's table too. A reduce that adds learned sinks
 // passes the layer's, one per query head, last.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, bool Table,
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, uint Table,
           bool GatesAfterQueries = false, class... Sinks>
 inline void splash_attention_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *packed_qkv,
@@ -120,14 +121,78 @@ SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
 PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false)
 #undef PAGED_ATTENTION_SPLIT
 
+// Apple7/8 register tile (paged_attention_sgf.h): the bindings, grid and
+// split list of the split above (SplashAttentionSplits, page tables through
+// the lane table), one simdgroup per eight fused rows of the tile's part
+// (32 x Group / Parts threads). Slots, partials and statistics are the MPP
+// tile's, so the reduces below combine them unchanged. There are no INT8
+// query codes: the register tile reads INT8 keys as exact half already.
+// A Q4 split (Staged 1) expands each page into a threadgroup bfloat stage
+// that its simdgroups share; the INT8 and BF16 splits read their pages as is.
+#define SGF_KV_STAGE_0(HeadDim)
+#define SGF_KV_STAGE_1(HeadDim) alignas(16) threadgroup bfloat kv_stage[SplashKvPageTokens * HeadDim];
+#define SGF_KV_STAGE_ARGUMENT_0
+#define SGF_KV_STAGE_ARGUMENT_1 , kv_stage
+#define SGF_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Staged)                         \
+  kernel void Name(                                                                                           \
+      device bfloat *queries [[buffer(0)]],                                                                   \
+      device float *partials [[buffer(1)]],                                                                   \
+      device float *statistics [[buffer(2)]],                                                                 \
+      device const SplashTreeRow *tree [[buffer(3)]],                                                         \
+      device const SplashLaneRows *layout [[buffer(4)]],                                                      \
+      constant SplashAttentionParams &params [[buffer(5)]],                                                   \
+      constant SplashAttentionSplits &splits [[buffer(6)]],                                                   \
+      constant ulong *page_tables [[buffer(7)]],                                                              \
+      uint3 group [[threadgroup_position_in_grid]],                                                           \
+      uint sg [[simdgroup_index_in_threadgroup]],                                                             \
+      uint lane [[thread_index_in_simdgroup]]) {                                                              \
+    constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(Group);                                                \
+    constexpr uint Simdgroups = Group / Parts;                                                                \
+    threadgroup uint query_stage[Simdgroups * 32 * (HeadDim / 8)];                                            \
+    SGF_KV_STAGE_##Staged(HeadDim)                                                                            \
+    const uint split = splash_attention_split_index(splits, group.y);                                         \
+    const uint kv_head = group.x;                                                                             \
+    const uint s = splits.sequence[group.y], part = splits.part[group.y], split_count = splits.split_count[s];\
+    constant SplashAttentionSequence &sequence = params.sequence[s];                                          \
+    const SplashAttentionRows rows = splash_attention_rows(layout, params, s);                                \
+    const SplashAttentionTile tile =                                                                          \
+        splash_attention_tile_part<Group, SPLASH_ATTENTION_TILE_ROWS, Parts, HeadDim>(                        \
+            splash_attention_tile<Heads, Group, HeadDim>(params, sequence, rows, kv_head, part / Parts,       \
+                                                         splits.first_slot[s], split_count),                  \
+            part % Parts, split_count);                                                                       \
+    if (!tile.active || split >= tile.splits || sg >= Simdgroups)                                             \
+      return;                                                                                                 \
+    q8sgf::tile<Heads, Group, CacheElement, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, Window>(             \
+        queries + tile.offset, splash_attention_page_table(page_tables, params, s), params.kv, kv_head,       \
+        tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,                      \
+        tile.first_slot + split, splash_attention_tree(params, sequence, rows, tree, tile.first_position),    \
+        sg, lane, query_stage SGF_KV_STAGE_ARGUMENT_##Staged);                                                \
+  }
+
+// Each dense geometry's register splits (SPLASH_ATTENTION_DENSE_GEOMETRIES),
+// INT8 and BF16 pages, and Q4 for Muse Glimmer's full layers: the MPP splits'
+// names with _sgf after _split.
+#define SGF_ATTENTION_SPLITS(Suffix, Heads, Group, HeadDim, Window, Output)                                   \
+  SGF_ATTENTION_SPLIT(attention_q8_split_sgf##Suffix, Heads, Group, HeadDim, Window, int8_t, 0)               \
+  SGF_ATTENTION_SPLIT(attention_bf16_split_sgf##Suffix, Heads, Group, HeadDim, Window, bfloat, 0)
+SPLASH_ATTENTION_DENSE_GEOMETRIES(SGF_ATTENTION_SPLITS)
+#undef SGF_ATTENTION_SPLITS
+SGF_ATTENTION_SPLIT(attention_q4_split_sgf_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, 1)
+#undef SGF_ATTENTION_SPLIT
+#undef SGF_KV_STAGE_0
+#undef SGF_KV_STAGE_1
+#undef SGF_KV_STAGE_ARGUMENT_0
+#undef SGF_KV_STAGE_ARGUMENT_1
+
 // Bindings: the partials and statistics, the projection's packed rows (a
 // gated geometry's gates, another buffer of the dispatch for an ungated one),
 // the out-projection's input rows, its table and the table's sums (other
 // buffers of the dispatch without a table), the command's layout, then the
 // parameters and the splits; a reduce that adds learned sinks binds the
 // layer's, an F32 per query head, before them. Each is compiled plain and,
-// _table16, writing the out-projection's Table16 input too. A SINKS
-// geometry's reduce has no output gate (Flint's layers have none).
+// _table16, writing the out-projection's Table16 input too, or _table16f its
+// Table16F input (Apple7/8's register tile). A SINKS geometry's reduce has no
+// output gate (Flint's layers have none).
 #define PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Table, GatesAfterQueries)          \
   kernel void Name(                                                                                           \
       device const float *partials [[buffer(0)]],                                                             \
@@ -170,14 +235,23 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
         weights, group_values, pairs, sinks);                                                                 \
   }
 #define PAGED_ATTENTION_REDUCE_GATED(Suffix, Heads, Group, HeadDim, Window)                                   \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, false, false)        \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, true, false)
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, 0, false)             \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window,             \
+                                SplashAttentionTable16, false)                                                \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16f, Heads, Group, HeadDim, Window,            \
+                                SplashAttentionTable16F, false)
 #define PAGED_ATTENTION_REDUCE_GATES_AFTER_QUERIES(Suffix, Heads, Group, HeadDim, Window)                     \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, false, true)         \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, true, true)
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, 0, true)             \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window,             \
+                                SplashAttentionTable16, true)                                                 \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16f, Heads, Group, HeadDim, Window,            \
+                                SplashAttentionTable16F, true)
 #define PAGED_ATTENTION_REDUCE_SINKS(Suffix, Heads, Group, HeadDim, Window)                                   \
-  PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks, Heads, Group, HeadDim, Window, false)  \
-  PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks_table16, Heads, Group, HeadDim, Window, true)
+  PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks, Heads, Group, HeadDim, Window, 0)      \
+  PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks_table16, Heads, Group, HeadDim, Window, \
+                                     SplashAttentionTable16)                                                  \
+  PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks_table16f, Heads, Group, HeadDim,        \
+                                     Window, SplashAttentionTable16F)
 #define PAGED_ATTENTION_REDUCES(Suffix, Heads, Group, HeadDim, Window, Output)                                \
   PAGED_ATTENTION_REDUCE_##Output(Suffix, Heads, Group, HeadDim, Window)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_REDUCES)

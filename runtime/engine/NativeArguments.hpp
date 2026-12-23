@@ -79,6 +79,21 @@ struct NativeArguments final {
   // Neural Engine when that is faster (splash serve --disable-ane turns it
   // off).
   bool neuralEngine = true;
+  // --ane-ffn-share SHARE and --ane-ffn-minimum-rows ROWS: the split's share
+  // and least chunk rows as given, none to calibrate them
+  // (AneFfnSetting::fromGiven); neither with --ane off.
+  std::optional<double> aneFfnShare;
+  std::optional<uint32_t> aneFfnMinimumRows;
+  // --prefill-mode bounded|full and --prefill-bound-ms: the isolated prefill
+  // command bound (Scheduler.hpp), infinite for full.
+  double prefillCommandMilliseconds = kDefaultPrefillCommandMilliseconds;
+  // --prefill-bound-scope buffer|command: whether that bound holds each
+  // command buffer or the whole command (EngineConfig::prefillBoundPerBuffer).
+  bool prefillBoundPerBuffer = EngineConfig{}.prefillBoundPerBuffer;
+  // --contended-prefill-rows ROWS: the rows below which a contended prefill
+  // command never shrinks (EngineConfig::contendedPrefillRows). Zero for the
+  // GPU family's default (defaultContendedFloorRows).
+  uint32_t contendedPrefillRows = 0;
   // --ane-calibration again: the split's start calibrates again instead of
   // taking this Mac's record (splash serve --recalibrate-ane,
   // AneFfnSetting::recalibrate).
@@ -121,7 +136,6 @@ struct NativeArguments final {
 // and inspects the model the directory, its model root, holds. Throws
 // UsageError for a command line it refuses and ModelRootError for the model
 // root it names.
-[[nodiscard]] NativeArguments parseNativeArguments(int argc,
-                                                   const char *const *argv);
+[[nodiscard]] NativeArguments parseNativeArguments(int argc, const char *const *argv, bool apple7Or8);
 
 } // namespace splash::engine

@@ -114,6 +114,10 @@ inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
 #define GGUF_COLUMN_COLUMNS 32u
 #define GGUF_COLUMN_SPLITS 8u
 #define GGUF_COLUMN_THREADS (GGUF_COLUMN_SPLITS * 32u)
+// Apple7/8's ordered low projection assigns four lanes to consecutive
+// 32-input groups of a column, retaining the unsplit tile's eight sums.
+#define GGUF_COLUMN_ORDERED_LANES 4u
+#define GGUF_COLUMN_ORDERED_COLUMNS (GGUF_COLUMN_COLUMNS / GGUF_COLUMN_ORDERED_LANES)
 // The matrix tile's parameters and the prefill tile's mix (GgufMatrixParams,
 // GgufPrefillMixParams) hold these, `rows` the plan's live rows, any number.
 struct GgufColumnParams {
@@ -167,6 +171,32 @@ inline constexpr uint64_t table16_sums_per_tile(uint32_t width) {
   return table16_sums32_offset(width) + uint64_t(width) / 32 * 8;
 }
 
+// Apple7/8's MMA prefill tiles (kernels/shared/gguf_linear_mma.metal, ops::Linear::addGgufPrefillMma): the grid
+// covers the chunk's 64-row tiles, one segment a dispatch; the simdgroups of the last tile whose rows start past
+// `rows` skip their matmuls.
+struct GgufPrefillMmaParams {
+  uint32_t input_size;  // K
+  uint32_t rows;        // rows of the chunk
+  uint32_t out_stride;  // columns of a destination row
+  uint32_t out_offset;  // first destination column of this segment
+};
+static_assert(sizeof(GgufPrefillMmaParams) == 16, "GGUF MMA prefill parameters are 16 bytes on both sides");
+// Their residual kernels over a view of the leading inputs of wider weight rows
+// (gguf_prefill_mma_<format>_r_leading_inputs): each row of the planes holds plane_input_size inputs, of which the
+// projection reads the first prefill.input_size.
+struct GgufPrefillLeadingParams {
+  GgufPrefillMmaParams prefill;
+  uint32_t plane_input_size;
+};
+static_assert(sizeof(GgufPrefillLeadingParams) == 20,
+              "GGUF leading-input prefill parameters are 20 bytes on both sides");
+// Their split-K kernels (gguf_prefill_mma_split_*): grid (64-row tiles, column tiles, K partitions).
+struct GgufPrefillSplitParams {
+  GgufPrefillMmaParams prefill;
+  uint32_t splits;
+};
+static_assert(sizeof(GgufPrefillSplitParams) == 20,
+              "GGUF split-K prefill parameters are 20 bytes on both sides");
 // The prefill kernels (gguf_prefill_<format>_<e>) and the int8 ones (GgufPrefillInt8Params) take up to three column
 // segments of the kernel's format in one dispatch, tiles in segment order, as a fused decode dispatch takes them; a
 // single tensor is one segment.

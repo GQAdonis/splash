@@ -42,11 +42,8 @@ inline uint2 klogical(uint k) {
 
 // One simdgroup writes one span of one row; the lane holds elements
 // 2 lane, 2 lane + 1.
-inline void write_input(device bfloat *table, device float *sums, uint width, uint span,
-                        uint row, uint lane, bfloat a, bfloat b) {
-  const uint2 l = klogical(2 * lane);
-  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y, row)] = a;
-  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y + 1, row)] = b;
+[[clang::always_inline]] inline void write_input_sums(device float *sums, uint width, uint span,
+                                                   uint row, uint lane, bfloat a, bfloat b) {
   float s = float(a) + float(b);
   s += simd_shuffle_xor(s, 1u);
   s += simd_shuffle_xor(s, 2u);
@@ -56,9 +53,38 @@ inline void write_input(device bfloat *table, device float *sums, uint width, ui
   if ((lane & 15) == 0) sums[table16_sums32_offset(width) + (span * (GGUF_TABLE16_SPAN_SUMS / kRows) + lane / 16) * kRows + row] = s32;
 }
 
+// Keep the BF16 table stores in their original representation.
+inline void write_input(device bfloat *table, device float *sums, uint width, uint span,
+                        uint row, uint lane, bfloat a, bfloat b) {
+  const uint2 l = klogical(2 * lane);
+  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y, row)] = a;
+  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y + 1, row)] = b;
+  write_input_sums(sums, width, span, row, lane, a, b);
+}
+
+inline void write_input(device float *table, device float *sums, uint width, uint span,
+                        uint row, uint lane, bfloat a, bfloat b) {
+  const uint2 l = klogical(2 * lane);
+  // The register tile folds the reciprocal scale into its odd-pair operands.
+  const float scale = l.x & 1 ? 0.0625f : 1.0f;
+  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y, row)] = float(a) * scale;
+  table[span * GGUF_TABLE16_SPAN_VALUES + xt_offset(l.x, l.y + 1, row)] = float(b) * scale;
+  write_input_sums(sums, width, span, row, lane, a, b);
+}
+
 struct Table16 {
+  typedef bfloat Elem;
   static ulong sums_per_tile(uint width) { return table16_sums_per_tile(width); }
   static void write(device bfloat *table, device float *sums, uint width, uint span, uint row,
+                    uint lane, bfloat a, bfloat b) {
+    write_input(table, sums, width, span, row, lane, a, b);
+  }
+};
+
+struct Table16F {
+  typedef float Elem;
+  static ulong sums_per_tile(uint width) { return table16_sums_per_tile(width); }
+  static void write(device float *table, device float *sums, uint width, uint span, uint row,
                     uint lane, bfloat a, bfloat b) {
     write_input(table, sums, width, span, row, lane, a, b);
   }

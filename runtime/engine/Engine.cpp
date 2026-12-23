@@ -70,7 +70,19 @@ std::string resourceTimeoutMessage(metal::AllocationFailure failure) {
 Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
                EngineEventSink &events)
     : config_(config), cache_(cache), writeBehind_(cache), model_(model), events_(events),
-      scheduler_(config_.scheduling, model.commandLimits(), model) {
+      scheduler_(
+          [&] {
+            // The fork's Apple7/8 prefill bounds, which the bootstrap sets
+            // in the engine's config (unbounded elsewhere).
+            SchedulerConfig scheduling = config_.scheduling;
+            scheduling.isolatedBoundMilliseconds = config_.prefillCommandMilliseconds;
+            scheduling.isolatedBuffers = config_.prefillBoundPerBuffer ? model.prefillCommandBuffers() : 1;
+            scheduling.reportPrefillBound = config_.reportPrefillBound;
+            scheduling.tailAlignment = model.prefillTailAlignment();
+            scheduling.contendedFloorRows = config_.contendedPrefillRows;
+            return scheduling;
+          }(),
+          model.commandLimits(), model) {
   if (!config_.maxContext || !config_.vocabularySize) {
     throw std::invalid_argument("context and vocabulary sizes must be positive");
   }

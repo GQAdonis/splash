@@ -3,6 +3,12 @@
 #include "CommandWatchdog.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
+#include "metal/abi/BlockIndexer.h"
+#include "metal/abi/BlockResidualMix.h"
+#include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/HyperConnection.h"
+#include "metal/abi/MessageGate.h"
+#include "metal/abi/MoE.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
@@ -35,6 +41,7 @@
 #include <utility>
 
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace splash::metal {
@@ -197,6 +204,7 @@ NSUInteger addedBuffers(const EventStep &step) noexcept {
     case EventStep::Kind::Signal: return 1;
     case EventStep::Kind::Wait: return 0;
     case EventStep::Kind::Host: return 1 + (step.gpu == HostStepGpu::Awake) + (step.beside > 0);
+    case EventStep::Kind::Break: return 1;
     }
     return 0;
 }
@@ -209,10 +217,12 @@ NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSU
     size_t before = 0, joined = 0;
     NSUInteger buffers = earlier + 1;
     for (const EventStep &step : events) {
-        if (step.kind == EventStep::Kind::Host ? !step.work : !step.event || !step.value)
-            throw MetalBackendError(step.kind == EventStep::Kind::Host
-                                        ? "host step needs work"
-                                        : "event step needs an event and a nonzero value");
+        if (step.kind == EventStep::Kind::Host     ? !step.work
+            : step.kind == EventStep::Kind::Break ? step.event || step.value
+                                                  : !step.event || !step.value)
+            throw MetalBackendError(step.kind == EventStep::Kind::Host    ? "host step needs work"
+                                    : step.kind == EventStep::Kind::Break ? "a command buffer break takes no event"
+                                                                          : "event step needs an event and a nonzero value");
         if (step.gpu == HostStepGpu::Awake && step.kind != EventStep::Kind::Host)
             throw MetalBackendError("only a host step keeps the GPU awake");
         if ((step.beside || !step.writes.empty()) && step.kind != EventStep::Kind::Host)
@@ -241,6 +251,19 @@ NSUInteger checkEvents(std::span<const EventStep> events, size_t dispatches, NSU
 // (host_step_wait).
 void release(id<MTLBuffer> releases, uint32_t value) noexcept {
     static_cast<std::atomic<uint32_t> *>(releases.contents)->store(value, std::memory_order_release);
+}
+
+// Reads macOS's VM memory pressure level, the same kernel counter the memory
+// governor and file cache sample. Anything other than NORMAL (warning,
+// critical, or an unreadable sysctl) counts as memory pressure.
+bool systemMemoryPressure() noexcept {
+    uint32_t level = 0;
+    size_t size = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) != 0 ||
+        size != sizeof(level)) {
+        return true;
+    }
+    return level != DISPATCH_MEMORYPRESSURE_NORMAL;
 }
 
 double awakeSeconds() noexcept {
@@ -330,19 +353,100 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+// M1/M2 can compile these shared kernels with a register budget that leaves
+// fewer threads than their dispatch takes (576 for vocabulary search on an
+// M1 Max). Request their dispatch limit when compiling those pipelines.
+NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
+    if (name == "decode_sample_vocabulary_search" || name == "decode_sample_vocabulary_draw")
+        return SPLASH_TARGET_VOCABULARY_THREADS;
+    if (name == "block_indexer_select" || name == "block_indexer_select_tree")
+        return BLOCK_INDEXER_SELECT_THREADS;
+    if (name == "norm_rms_staged" || name == "norm_rms_staged_f32")
+        return SPLASH_STAGED_NORM_THREADS;
+    if (name == "moe_combine_convolution")
+        return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
+    if (name.starts_with("block_residual_mix"))
+        return BLOCK_RESIDUAL_MIX_THREADS;
+    // The gates' whole 16-row tile takes a simdgroup a worker's columns: 768
+    // threads for a 2,304-value row, where the M1 Pro compiles it for 384. The
+    // sliced tiles keep their own limit (576 at F32), which plans' four or six
+    // slices fit; forced to 768, the F32 apply of three gates took 13% longer.
+    if (name == "message_gate_apply_f32_m16" || name == "message_gate_apply_bf16_m16")
+        return 32 * MESSAGE_GATE_MAXIMUM_WORKERS;
+    // The sliced applies take a row's 32-column pieces in four or six slices:
+    // 18 simdgroups at four of a 2,304-value row, where an M1 Max compiles the
+    // eight-row apply for 384 threads.
+    if (name.starts_with("message_gate_apply") && name.ends_with("_split"))
+        return 32 * (MESSAGE_GATE_WORKER_COLUMNS * MESSAGE_GATE_MAXIMUM_WORKERS / MESSAGE_GATE_PIECE_COLUMNS / 4);
+    // A verify step's tree rows and the draft's rows ahead take a thread each
+    // in one threadgroup, 16 a lane: 1,024 at 64 lanes, where an M1 Max
+    // compiles draft_ahead for 832 and the M1 Pro draft_verify_rows for 640.
+    if (name == "draft_verify_rows" || name == "draft_ahead")
+        return SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+    // The convolutions' threadgroups take up to 1,024 threads, one a run of
+    // channels (ShortConvolution.cpp), where an M1 Max compiles them for 448.
+    if (name.starts_with("short_convolution"))
+        return 1024;
+    return 0;
+}
+
 // The pipeline of function `name` of `source` at these function constants,
 // and with `stagedExpertTiles` (an instrumented backend's,
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
 // function declares it. It touches no backend state, and Metal's device and
 // library are thread-safe, so any thread may create one.
+//
+// The constants are positional, value i at index i, and must reach exactly the
+// function's last required one, all uint: Metal runs a function with a
+// constant left unset, reading it as zero, so a format-switch kernel short of
+// one would decode the wrong format without an error. An index below the last
+// that the function does not declare is padding and must be zero (fused PQ2_0
+// int8 decode declares index 3 alone). Optional constants
+// (is_function_constant_defined, as kMoeStagedOnly) are not counted. The check
+// reads the function's declarations once per pipeline created, never per
+// dispatch.
+//
+// On Apple7/8 a function with an Apple7/8 instance in the library (`name`
+// plus "_apple7") compiles as that instance under the same pipeline name, so
+// that no op or plan tells the families apart: the block residual mixes'
+// precise scores.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
-                                           [[maybe_unused]] bool stagedExpertTiles) {
+                                           [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
     NSString *key = checkedNSString(name, "pipeline name");
-    NSError *error = nil;
+    if (apple7Or8) {
+        NSString *apple7 = [key stringByAppendingString:@"_apple7"];
+        if ([source.functionNames containsObject:apple7]) key = apple7;
+    }
     id<MTLFunction> function = nil;
-    if (constants.empty()) {
+    if (apple7Or8) {
         function = [source newFunctionWithName:key];
+        if (!function) throw MetalBackendError("missing Metal function: " + std::string(name));
+        NSDictionary<NSString *, MTLFunctionConstant *> *declared = function.functionConstantsDictionary;
+        size_t span = 0;
+        bool uints = true;
+        std::vector<bool> declares(constants.size());
+        for (MTLFunctionConstant *constant in declared.allValues) {
+            if (!constant.required) continue;
+            span = std::max<size_t>(span, size_t{constant.index} + 1);
+            uints = uints && constant.type == MTLDataTypeUInt;
+            if (constant.index < declares.size()) declares[constant.index] = true;
+        }
+        if (!uints || span != constants.size()) {
+            throw MetalBackendError("pipeline " + std::string(name) + " sets " + std::to_string(constants.size()) +
+                                    " uint function constants of the function's " + std::to_string(span));
+        }
+        for (size_t index = 0; index < constants.size(); ++index) {
+            if (!declares[index] && constants[index] != 0) {
+                throw MetalBackendError("pipeline " + std::string(name) + " sets function constant " +
+                                        std::to_string(index) + ", which the function does not declare, to " +
+                                        std::to_string(constants[index]));
+            }
+        }
+    }
+    NSError *error = nil;
+    if (constants.empty()) {
+        if (!function) function = [source newFunctionWithName:key];
     } else {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
         [values setConstantValues:constants.data() type:MTLDataTypeUInt
@@ -354,14 +458,26 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
         }
 #endif
         function = [source newFunctionWithName:key constantValues:values error:&error];
+        if (apple7Or8 && !function) {
+            throw MetalBackendError("unable to specialize Metal function " + std::string(name) + ": " +
+                                    errorDescription(error));
+        }
     }
     if (!function) {
         throw MetalBackendError(
             "missing Metal function: " + std::string(name) +
             (error ? ": " + errorDescription(error) : ""));
     }
-    id<MTLComputePipelineState> result =
-        [device newComputePipelineStateWithFunction:function error:&error];
+    id<MTLComputePipelineState> result;
+    if (const NSUInteger threads = apple7Or8 ? apple7Or8ThreadLimit(name) : 0) {
+        MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
+        descriptor.computeFunction = function;
+        descriptor.maxTotalThreadsPerThreadgroup = threads;
+        result = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+                                                  reflection:nil error:&error];
+    } else {
+        result = [device newComputePipelineStateWithFunction:function error:&error];
+    }
     if (!result) {
         throw MetalBackendError(
             "unable to create Metal pipeline " + std::string(name) +
@@ -486,6 +602,38 @@ struct BackendAsyncState {
     mutable std::mutex gateMutex;
     uint64_t nextSequence = 0;
     uint64_t activeSequence = 0;
+    // A command submitted and not yet completed (activeSequence != 0 until
+    // completeSubmission), kept on Apple7/8 only (tracksSubmission) and read
+    // without the gate by the residency heartbeat (Residency), which must not
+    // wait on it: a command's buffers may be let go under the gate, and
+    // letting one go waits on the heartbeat's queue.
+    bool tracksSubmission = false;
+    std::atomic<bool> submissionActive{false};
+    // When the last tracked command completed, in AwakeClock nanoseconds,
+    // stored before submissionActive clears: the heartbeat's quiet period
+    // counts from it (Residency::kQuiet).
+    std::atomic<AwakeClock::rep> lastCompletion{0};
+    // The tails being committed or not yet ended (CommandTail), under the
+    // same rule: the heartbeat rests for one as for a command.
+    std::atomic<int> tailsInFlight{0};
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+    // BackendInstrumentation::setResidencyMemoryPressure: -1 samples macOS,
+    // 0 forces normal pressure, 1 forces memory pressure.
+    std::atomic<int> forcedResidencyPressure{-1};
+#endif
+
+    void tailEnded() noexcept {
+        if (!tracksSubmission) return;
+        lastCompletion.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        tailsInFlight.fetch_sub(1, std::memory_order_release);
+    }
+
+    // Clears submissionActive and stamps the completion, under gateMutex.
+    void endTrackedSubmission() noexcept {
+        if (!tracksSubmission || !submissionActive.load(std::memory_order_relaxed)) return;
+        lastCompletion.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        submissionActive.store(false, std::memory_order_release);
+    }
     size_t activeDispatchCount = 0;
     // Last observed host progress, under gateMutex. A final buffer still
     // not enqueued cannot tell a step awaiting pickup from one doing work.
@@ -534,6 +682,7 @@ struct BackendAsyncState {
                 "Metal backend already has an in-flight command");
         }
         activeSequence = ++nextSequence;
+        if (tracksSubmission) submissionActive.store(true, std::memory_order_release);
         // The runner may take a step up before commitSubmission.
         lastPickup = lastReturn = 0;
         return activeSequence;
@@ -560,6 +709,7 @@ struct BackendAsyncState {
         commandWatchdog.complete(sequence);
         if (activeSequence == sequence) {
             activeSequence = 0;
+            endTrackedSubmission();
             activeCommand = nil;
             activeCompletion = {};
         }
@@ -568,6 +718,8 @@ struct BackendAsyncState {
     void completeSubmission(uint64_t sequence) noexcept {
         std::lock_guard lock(gateMutex);
         commandWatchdog.complete(sequence);
+        // The GPU is done with it, though its ticket may be taken later.
+        if (activeSequence == sequence) endTrackedSubmission();
     }
 
     // A host step of the command was taken up or returned at nowSeconds
@@ -1165,6 +1317,7 @@ struct CommandTail {
                 std::lock_guard lock(mutex);
                 ended = true;
             }
+            backend->tailEnded();
             condition.notify_all();
         }
     };
@@ -1560,9 +1713,15 @@ struct MetalBackend::Impl {
                     item.pipeline =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
         }
-        for (const PreparedDispatch &item : dispatches)
-            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
-                throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
+        for (const PreparedDispatch &item : dispatches) {
+            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup) {
+                if (!capabilities.isApple7Or8())
+                    throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
+                throw MetalBackendError("threadsPerThreadgroup " + std::to_string(item.threadCount) +
+                                        " exceeds pipeline '" + item.source->pipelineName + "' capability " +
+                                        std::to_string(item.pipeline.maxTotalThreadsPerThreadgroup));
+            }
+        }
     }
 
     // Creates the pipelines of `keys`, none of them cached, together
@@ -1591,7 +1750,7 @@ struct MetalBackend::Impl {
                     const auto started = AwakeClock::now();
                     try {
                         created[index].pipeline = createPipeline(device, library, requested[index].name,
-                                                                 requested[index].constants, staged);
+                                                                 requested[index].constants, staged, capabilities.isApple7Or8());
                     } catch (...) {
                         created[index].failure = std::current_exception();
                     }
@@ -1639,7 +1798,7 @@ struct MetalBackend::Impl {
     // outside the cache.
     id<MTLComputePipelineState> newPipeline(id<MTLLibrary> source, std::string_view name) {
         const auto started = AwakeClock::now();
-        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false);
+        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false, capabilities.isApple7Or8());
         noteCreated(name, {}, millisecondsSince(started));
         return result;
     }
@@ -1989,8 +2148,18 @@ struct MetalBackend::Impl {
     // warning says so. If no spin was spinning at its release, the GPU busy
     // with other work, the check decides nothing: awake steps run as plain
     // ones for kHostStepSpinRecheck, and the first command with one after
-    // that checks again.
+    // that checks again. On Apple7/8 awake steps run as plain ones, unchecked
+    // and without a warning: a spin's buffer there starts once committed,
+    // before the work ahead of its step ended, and spins out its bound beside
+    // that work: a decode cycle of 49 streamed expert loads took 0.51-0.98 s
+    // instead of 93-144 ms (M2 Max, Flash-Next Q2_0; served with 24G of
+    // experts, 4.6 against 44.6 tok/s). A spin held until the work ahead ended
+    // gained nothing over plain steps there.
     void checkHostStepSpin() {
+        if (capabilities.isApple7Or8()) {
+            nextSpinCheck = AwakeClock::time_point::max();
+            return;
+        }
         @autoreleasepool {
             try {
                 HostStepSpin spin = newHostStepSpin();
@@ -2102,7 +2271,7 @@ struct MetalBackend::Impl {
         // The buffers before the last commit as their encoding ends, or once
         // the host steps before them returned, so the GPU starts the
         // command's work while the rest is still encoded.
-        residency->use();
+        residency->command();
         // Metal may autorelease the command and its encoder, and the serving
         // loop's pool never drains, so their temporary ownership ends with
         // this submission. The command retains everything the GPU still
@@ -2162,6 +2331,18 @@ struct MetalBackend::Impl {
                                 command = encodeHostStep(command, leading, ticketState->hostSteps,
                                                          ticketState->sequence, *step, join, failEncoding);
                                 if (step->beside) joinAt = encoded + step->beside;
+                                continue;
+                            }
+                            if (step->kind == EventStep::Kind::Break) {
+                                // Committed after the host steps before it returned, as every
+                                // buffer of a command with host steps is (HostSteps::commitAfter):
+                                // its work may read what a step's load wrote.
+                                leading.push_back(command);
+                                commitEncoded(command);
+                                command = [queue commandBuffer];
+                                if (!command) {
+                                    failEncoding("unable to create Metal command buffer");
+                                }
                                 continue;
                             }
                             id<MTLSharedEvent> event =
@@ -2351,7 +2532,16 @@ struct MetalBackend::Impl {
                         [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
                             end->finish(ended);
                         }];
-                        commitEncoded(command);
+                        // Counted before it can run, so that the heartbeat never misses it.
+                        if (asyncState->tracksSubmission)
+                            asyncState->tailsInFlight.fetch_add(1, std::memory_order_release);
+                        try {
+                            commitEncoded(command);
+                        } catch (...) {
+                            if (asyncState->tracksSubmission)
+                                asyncState->tailsInFlight.fetch_sub(1, std::memory_order_release);
+                            throw;
+                        }
                         tail = std::move(made);
                     } catch (...) {
                         if (!tailLeftOut) {
@@ -2402,18 +2592,22 @@ struct MetalBackend::Impl {
     // for it, then hands back an already-completed ticket with the summed
     // timing, so callers observe the usual asynchronous contract.
     // Host steps run between the dispatches, in order, each `then` after its
-    // work (EventStep::Kind::Host); a command with other event steps is
-    // refused.
+    // work (EventStep::Kind::Host). Profiled dispatches run as commands of
+    // their own, so a Break (a command boundary) needs no replay; a command
+    // with signals or waits is refused.
     CommandTicket submitProfiled(std::span<const ComputeDispatch> dispatches,
                                  std::span<const EventStep> events,
                                  CommandCompletion completion) {
-        if (std::ranges::any_of(events, [](const EventStep &step) { return step.kind != EventStep::Kind::Host; }))
+        if (std::ranges::any_of(events, [](const EventStep &step) {
+                return step.kind != EventStep::Kind::Host && step.kind != EventStep::Kind::Break;
+            }))
             throw MetalBackendError("dispatch profiling does not replay event steps");
         const PreparedCommand command = prepare(dispatches, events);
         CommandTiming total;
         auto step = events.begin();
         const auto runSteps = [&](size_t before) {
             for (; step != events.end() && step->before == before; ++step) {
+                if (step->kind == EventStep::Kind::Break) continue;
                 step->work();
                 if (step->then) step->then();
             }
@@ -2552,6 +2746,10 @@ uint64_t MetalBuffer::sizeBytes() const noexcept {
     return impl_ ? impl_->lengthBytes : 0;
 }
 
+uint64_t MetalBuffer::offsetBytes() const noexcept {
+    return impl_ ? impl_->offsetBytes : 0;
+}
+
 uint64_t MetalBuffer::allocatedBytes() const noexcept {
     return impl_ ? impl_->allocation->bytes : 0;
 }
@@ -2685,9 +2883,41 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
         // driver program is compiled when a keep-alive lapses.
+        // On Apple7/8 its heartbeat rests while a command runs near the GPU's
+        // working-set limit or under system memory pressure (Residency).
+        std::function<Residency::Busy()> busy;
+        if (impl_->capabilities.isApple7Or8()) {
+            impl_->asyncState->tracksSubmission = true;
+            const uint64_t workingSetBytes = impl_->capabilities.recommendedMaxWorkingSetBytes;
+            busy = [state = impl_->asyncState, accounting = impl_->accounting, workingSetBytes] {
+                // In flight first: a command seen done has its completion stored.
+                Residency::Busy now;
+                now.inFlight = state->submissionActive.load(std::memory_order_acquire) ||
+                               state->tailsInFlight.load(std::memory_order_acquire) > 0;
+                now.completed = AwakeClock::time_point(
+                    AwakeClock::duration(state->lastCompletion.load(std::memory_order_relaxed)));
+                // Cached atomics only: reading device.currentAllocatedSize can
+                // synchronize with an active GPU command (memoryStats).
+                // Metal's count is the backend's buffers plus the untracked
+                // memory at the last sample; never below the buffers alone.
+                const int64_t untracked = state->deviceUntrackedBytes.load(std::memory_order_relaxed);
+                now.allocatedBytes = accounting->allocatedBytes.load(std::memory_order_relaxed) +
+                                     static_cast<uint64_t>(std::max<int64_t>(untracked, 0));
+                now.workingSetBytes = workingSetBytes;
+                now.memoryPressure = systemMemoryPressure();
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+                if (const int forced = state->forcedResidencyPressure.load(std::memory_order_relaxed);
+                    forced >= 0) {
+                    now.memoryPressure = forced != 0;
+                }
+#endif
+                return now;
+            };
+        }
         impl_->residency = std::make_shared<Residency>(
             impl_->device,
-            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds);
+            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
+            std::move(busy));
     }
     impl_->sampleDeviceMemory();
 }
@@ -2885,17 +3115,24 @@ MetalBuffer MetalBackend::view(const MetalBuffer &base,
     if (base.impl_->allocation->accounting.get() != impl_->accounting.get()) {
         throw MetalBackendError("Metal buffer belongs to another backend");
     }
-    if (!lengthBytes || offsetBytes > base.impl_->lengthBytes ||
-        lengthBytes > base.impl_->lengthBytes - offsetBytes) {
+    return base.view(offsetBytes, lengthBytes);
+}
+
+MetalBuffer MetalBuffer::view(uint64_t offsetBytes, uint64_t lengthBytes) const {
+    if (!impl_) {
+        throw MetalBackendError("cannot view an empty Metal buffer");
+    }
+    if (!lengthBytes || offsetBytes > impl_->lengthBytes ||
+        lengthBytes > impl_->lengthBytes - offsetBytes) {
         std::ostringstream message;
         message << "Metal buffer view is out of range: offset=" << offsetBytes
                 << " length=" << lengthBytes
-                << " base_length=" << base.impl_->lengthBytes;
+                << " base_length=" << impl_->lengthBytes;
         throw MetalBackendError(message.str());
     }
-    auto result = std::make_shared<MetalBuffer::Impl>();
-    result->allocation = base.impl_->allocation;
-    result->offsetBytes = base.impl_->offsetBytes + offsetBytes;
+    auto result = std::make_shared<Impl>();
+    result->allocation = impl_->allocation;
+    result->offsetBytes = impl_->offsetBytes + offsetBytes;
     result->lengthBytes = lengthBytes;
     return MetalBuffer(std::move(result));
 }
@@ -3130,6 +3367,11 @@ std::optional<bool> BackendInstrumentation::hostStepSpinDecision(const MetalBack
     if (impl.hostStepSpin) return true;
     if (impl.nextSpinCheck == AwakeClock::time_point::max()) return false;
     return std::nullopt;
+}
+
+void BackendInstrumentation::setResidencyMemoryPressure(MetalBackend &backend, std::optional<bool> pressured) {
+    backend.impl_->asyncState->forcedResidencyPressure.store(
+        pressured ? (*pressured ? 1 : 0) : -1, std::memory_order_relaxed);
 }
 #endif
 

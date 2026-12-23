@@ -20,7 +20,8 @@ ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations
     : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
       draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
-      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}
+      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
+      attentionTile_(linear_.calibration().simdgroupMma ? AttentionTile::Register : AttentionTile::Mpp) {}
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
                                                    std::span<const AttentionVariant> paged,
@@ -103,6 +104,11 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles, c.trellisWide};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
+  // Apple7/8's prefill tiles hold one height from 41 rows to 64, where an oQh
+  // projection's kernel changes every 8 rows (trellisKernelRows): a class
+  // starts at each, so warmup creates them all (a few more chunks of <= 64 rows).
+  const bool trellisClasses = calibration().simdgroupMma;
+  uint32_t lastTrellis = 0;
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
     const LinearPlan plan = linear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
@@ -112,11 +118,13 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     const bool height = heights.emplace(tile, named ? plan.storageRows() / plan.rowGroups() : 0).second;
     const uint32_t norm = hyperNorms ? hyperNormGroupRows(rows) : 0u;
     const auto passes = expertPasses(rows);
-    if (height || norm != lastNorm || !warmedPasses.contains(passes)) {
+    const uint32_t trellis = trellisClasses ? trellisKernelRows(rows, trellisStaged(calibration())) : 0;
+    if (height || norm != lastNorm || trellis != lastTrellis || !warmedPasses.contains(passes)) {
       first.push_back(rows);
       warmedPasses.insert(passes);
     }
     lastNorm = norm;
+    lastTrellis = trellis;
   }
   return first;
 }
@@ -174,19 +182,38 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   // A unit of one rotation block the int8 decode tiles take, whose plan's
   // storage rows name their row groups where it runs them.
   const UnitFormats int8Unit{.registerTakes = false, .decodeInt8Takes = true};
+  const bool simdgroup = calibration().simdgroupMma;
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, GateKernels, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, std::pair<LinearTile, uint32_t>, uint32_t, uint32_t, MoeConfig, bool, GateKernels,
+             uint32_t>
+      last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
-    const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
+    const LinearPlan whole = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
+    // On Apple7/8 a step of 33-56 rows runs two passes (LinearPlan::passes):
+    // the first's tile and height start classes, and the second's.
+    const std::span<const LinearPlan> passes = simdgroup ? whole.passes() : std::span<const LinearPlan>{};
+    const LinearPlan &plan = passes.empty() ? whole : passes.front();
+    const auto height = [](const LinearPlan &pass) {
+      const LinearTile tile = pass.configuration().tile;
+      const bool named =
+          tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
+      return std::pair{tile, named ? pass.storageRows() : 0};
+    };
+    const std::pair<LinearTile, uint32_t> second = passes.empty() ? std::pair{LinearTile{}, 0U} : height(passes.back());
     const LinearTile tile = plan.configuration().tile;
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
     // Past the decode tiles' rows an oQh projection computes whole halves of the prefill tile (trellisStorageRows) where
     // the staged tile's row groups hold whole 8 rows or 16: a target of such ones prices a class at a half alone.
     const bool halves = kernels.trellis && tile == LinearTile::GgufStaged && rows > kMaximumDecodeTileRows;
+    // Apple7/8 run a step of 57-64 rows on the prefill tile too (decodePassRows): it ends its class at the
+    // decode tiles' rows, as every other device's ends there, where an oQh target's kernels change
+    // (trellisKernelRows).
     const uint32_t tileRows = halves                            ? trellisStorageRows(rows, true)
                               : named                           ? plan.storageRows()
-                              : tile == LinearTile::GgufPrefill ? (rows + kMaximumStagedRows - 1) / kMaximumStagedRows
+                              : tile == LinearTile::GgufPrefill ? (rows <= kMaximumDecodeTileRows
+                                                                       ? 0
+                                                                       : (rows + kMaximumStagedRows - 1) / kMaximumStagedRows)
                                                                 : 0;
     const LinearWorkload rotated{{GGUF_TILE_COLUMNS, GGUF_ROTATION_BLOCK}, rows};
     const LinearConfig int8 = kernels.decodeInt8 ? selectProjection(calibration(), decodeLinear_.int8Activations(),
@@ -195,7 +222,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
-    const std::tuple key{tile, tileRows,
+    const std::tuple key{tile, tileRows, second,
                          int8.decodeInt8 ? Linear::plan(rotated, int8, FloatOutput::BFloat16).storageRows() : 0,
                          floatTileRows(calibration(), rows), config,
                          moe && MoE::plan(moe->first, rows, config).narrow(),
@@ -220,9 +247,9 @@ std::vector<uint32_t> ExecutionPlans::betweenRowClasses(bool trellis) const {
 
 AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                         kv::Layout layout, AttentionWorkspace capacity, StepKind step,
-                                        AttentionVariant variant) const {
+                                        AttentionVariant variant, uint64_t pieceWork) const {
   return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention, linear_.int8Activations(),
-                              capacity, step, variant);
+                              capacity, step, variant, attentionTile_, calibration().cores, pieceWork);
 }
 
 // The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's
@@ -232,7 +259,17 @@ constexpr uint32_t kDraftAttentionSplits = 4;
 
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
                                                  uint32_t lanes) const {
-  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits);
+  const auto tile = calibration().simdgroupMma ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
+  uint32_t splits = kDraftAttentionSplits;
+  // On Apple7/8 (128-thread register-MMA tile), double a single request's
+  // splits when the default grid (groups x 4) would under-fill a wide GPU
+  // (e.g. Qwen4's 4 groups = 16 threadgroups on a 24+ core Max). Batched
+  // drafts keep 4 splits on every GPU.
+  if (tile == DraftAttentionTile::K64 && lanes == 1 &&
+      uint64_t{draft_query_groups(shape.queryHeads)} * splits < calibration().cores) {
+    splits = std::min(splits * 2, DraftAttention::maximumSplits(tile));
+  }
+  return DraftAttention::plan(shape, lanes, splits, tile);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {

@@ -80,6 +80,20 @@ struct EngineConfig final {
   uint64_t pixelStagingBytes = kImageStagingBytes;
   // How the scheduler shares the time between prefill and decode.
   SchedulerConfig scheduling;
+  // Keep isolated prefill commands short enough that macOS does not abort
+  // them for starving the display (SchedulerConfig::isolatedBoundMilliseconds);
+  // kUnboundedPrefillCommand runs whole chunks.
+  double prefillCommandMilliseconds = kUnboundedPrefillCommand;
+  // Whether that bound holds each command buffer of a prefill command
+  // (model::Model::prefillCommandBuffers()) or the whole command. Some Macs
+  // abort a long command for starving the display however it is split, and
+  // need the whole command short.
+  bool prefillBoundPerBuffer = true;
+  bool reportPrefillBound = false;
+  // The fewest rows a contended cut leaves a unit, a power of two in
+  // [64, model::ExecutionLimits::prefillTokenBudget]; zero for the GPU
+  // family's default (defaultContendedFloorRows), which the bootstrap sets.
+  uint32_t contendedPrefillRows = 0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;

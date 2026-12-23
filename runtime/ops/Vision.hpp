@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "ops/DenseLinear.hpp"
+#include "ops/DenseAttention.hpp"
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
@@ -346,6 +347,7 @@ private:
   const VisionWeights &model_;
   uint32_t maximumPatches_ = 0;
   DenseLinear dense_;
+  DenseAttention attention_;
   ScratchArena arena_;
 };
 

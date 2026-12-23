@@ -177,6 +177,7 @@ struct Case final {
   // INT8 pages score against INT8 queries in every split (the q8q entries),
   // which the reference quantizes as the kernel does.
   bool int8Queries;
+  bool registerTile;
   uint32_t lanes;
   uint32_t rows;
   std::vector<uint32_t> histories;
@@ -250,11 +251,12 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
   }
   const auto spread = HostKvExtents::spread(allPages + 2);
   const std::vector<uint32_t> ids = HostKvExtents::mixedPages(spread, allPages, histories[0] + rows + lanes);
-  Case data{layoutOf(format), variant, int8Queries, lanes, rows, histories,
+  Case data{layoutOf(format), variant, int8Queries, backend.capabilities().appleGpuFamily < 9, lanes, rows, histories,
             HostKvExtents(backend, layoutOf(format, kLayer + 1), spread.extentPages, spread.extents),
             {}, {}, {}, 0, kFamily.sinks ? zeroed(backend, kQueryHeads * sizeof(float)) : metal::MetalBuffer{}};
   data.layer = data.pool.layer(kLayer);
-  data.parts = backend.capabilities().gpuClass() != GpuClass::Apple9;
+  // Apple7/8's register tile runs a chunk in tiles, as Apple9's.
+  data.parts = !data.registerTile && backend.capabilities().gpuClass() != GpuClass::Apple9;
   for (uint32_t head = 0; kFamily.sinks && head < kQueryHeads; ++head)
     contents<float>(data.sinks)[head] = sinkOf(head);
   const bool quantized = format == kv::Format::Int8;
@@ -590,7 +592,7 @@ ops::AttentionPlan planOf(const Case &data, const Staging &staging, ops::StepKin
       sequencesOf(data, staging), kQueryHeads, data.layout,
       test::onCores(data.attention(), step == ops::StepKind::Prefill ? data.cores : 32), ops::Int8Activations::On,
       ops::PagedAttention::workspace(data.lanes * ops::kAttentionSequenceSplits, kQueryHeads, data.layout), step,
-      data.variant);
+      data.variant, data.registerTile ? ops::AttentionTile::Register : ops::AttentionTile::Mpp);
 }
 
 // The encoding of a case's staged rows: their K/V into the pages (the test
@@ -676,7 +678,8 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
   }
   require(plan.sinks == kFamily.sinks &&
               plan.splitPipeline() ==
-                  "attention_" + (data.int8Queries ? std::string("q8q") : format) + "_split" + suffix &&
+                  "attention_" + (data.int8Queries ? std::string("q8q") : format) +
+                      (data.registerTile ? "_split_sgf" : "_split") + suffix &&
               plan.reducePipeline() == "attention_reduce" + suffix + sinks,
           "the plan names another variant's kernels");
   const bool listed = step == ops::StepKind::Decode && data.lanes > 1;
@@ -1578,6 +1581,7 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
 // The tables of 64 pairs a row: each row's angle, its position times the
 // pair's inverse frequency of the family's theta, NeoX's, to the KV ceiling.
 void checkRopeTables(metal::MetalBackend &backend) {
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   const std::vector<uint32_t> positions{0, 1, 511, 512, 4097, 262143, kv::kMaximumLogicalTokens - 1};
   const auto rows = uint32_t(positions.size());
   const metal::MetalBuffer targetPositions = zeroed(backend, rows * 3 * 4);
@@ -1589,12 +1593,14 @@ void checkRopeTables(metal::MetalBackend &backend) {
   const metal::MetalBuffer draft = zeroed(backend, SPLASH_DRAFT_ROPE_PAIRS * 4);
   metal::CommandGraph graph;
   ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, cosine, sine, draft, draft, {rows, 0, 1.0F},
-                       2048, kRotaryPairs);
-  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "rope_build_tables_p64",
+                       2048, precise, kRotaryPairs);
+  const char *pipeline = backend.capabilities().appleGpuFamily < 9 ? "rope_build_tables_p64_precise"
+                                                                  : "rope_build_tables_p64";
+  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == pipeline,
           "tables of 64 pairs run another kernel");
   rejects([&] {
     ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, cosine, sine, draft, draft, {rows, 0, 1.0F},
-                         2048, 48);
+                         2048, precise, 48);
   }, "no RoPE table kernel for the target's rotary pairs", "tables of pairs no kernel builds were accepted");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   double largest = 0;
@@ -1774,6 +1780,7 @@ int main(int argc, char **argv) {
     // split (the q8q entries); BF16 pages against bf16 queries.
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
                                               std::pair{kv::Format::BFloat16, false}}) {
+      if (int8Queries && backend.capabilities().appleGpuFamily < 9) continue;
       // Prefill tiles whose rows straddle their window's start: from the
       // history's start, after a cached prefix on either side of a window
       // and of a page, and long chunks after a long prefix, whose first tiles
@@ -1823,7 +1830,9 @@ int main(int argc, char **argv) {
           checkGatedRows(backend, format, int8Queries, ops::StepKind::Prefill, cores);
       }
     }
+    // Apple7/8's register tile has no INT8 query codes.
     for (const bool int8Queries : {false, true}) {
+      if (int8Queries && backend.capabilities().appleGpuFamily < 9) continue;
       checkNonFiniteQueries(backend, int8Queries, ops::StepKind::Decode, 16);
       for (const uint32_t cores : {1U, 16U}) checkNonFiniteQueries(backend, int8Queries, ops::StepKind::Prefill, cores);
     }
