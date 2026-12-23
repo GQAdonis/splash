@@ -1,5 +1,9 @@
 # Splash
 
+> **Apple7/8 integration candidate** · See the [M1 Max Qwen4 pilot](qualification/apple78/README.md).
+> This branch builds the community M1/M2 port from source. The official downloads
+> below remain M3+ builds. Hardware acceptance is pending.
+
 [![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)

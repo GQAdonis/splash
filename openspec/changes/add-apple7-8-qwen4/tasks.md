@@ -3,9 +3,9 @@
 - [x] 1.2 Specify the admission, dispatch and real-device behavior before integration.
 
 ## 2. Candidate
-- [ ] 2.1 Integrate the Apple7/8 sources, model support and tests on the separate branch.
-- [ ] 2.2 Verify baseline refusal, candidate device limits, dispatch boundaries and unchanged newer-family fixture rows.
-- [ ] 2.3 Validate OpenSpec and exercise the hardware runner's refusal and evidence handling.
+- [x] 2.1 Integrate the Apple7/8 sources, model support and tests on the separate branch.
+- [x] 2.2 Verify baseline refusal, candidate device limits, dispatch boundaries and unchanged newer-family fixture rows.
+- [x] 2.3 Validate OpenSpec and exercise the hardware runner's refusal and evidence handling.
 
 ## 3. Physical qualification
 - [ ] 3.1 Run the M1 Max Qwen4 pilot and review actual Metal, oracle, HTTP and timing receipts.
